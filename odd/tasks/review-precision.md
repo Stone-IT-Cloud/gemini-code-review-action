@@ -1,0 +1,135 @@
+# Review precision: verified findings, real anchors, no re-emission
+
+Issue #67 (false positives, mis-anchored findings, re-emission on every push).
+Branch: `fix/review-precision` · Runner: `.venv/bin/python3.14 -m pytest test/`
+Baseline before this branch: 369 passed, 3 failed, 8 errors (pre-existing, unrelated).
+
+## Specs
+
+- **S1 — State the reviewed commit.** Every produced review states the commit SHA the run
+  covers (`📋 Review: +12 / -3 lines, 2 files @ a1b2c3d`), and the SHA is also given to the
+  model in the chunk prompt. Issue: "Review the SHA the run is about, and state it in the
+  output."
+- **S2 — Anchors must exist in the diff.** An inline finding is posted only when its `file`
+  appears in the reviewed diff and its `line` is a RIGHT-side line of a hunk (added or
+  context). When the reported `line` is not on the RIGHT side, the line is relocated to the
+  line of the finding's `evidence`; when it cannot be relocated the finding is dropped and
+  counted as unlocatable. Issue: "does the anchored line contain the subject. Drop what
+  cannot be located."
+- **S3 — Evidence is verified against the code.** The model must quote the offending source
+  line in `evidence`. Verification drops a finding whose quoted evidence does not occur
+  (after whitespace normalization) in the reviewed file or in that file's diff hunk, and
+  drops a finding whose `suggestion` is identical to the anchored line. Issue: "Verify each
+  claim against the file before posting: does the `any` exist, is the return type declared".
+- **S4 — Falsified claims are dropped.** Two mechanical checks, applied to the enclosing
+  symbol of the anchor (falling back to the whole file): (a) the comment demands adding a
+  token that the code already contains → the claim is already satisfied; (b) the comment
+  asserts an absence (`implicit any`, `untyped`, `no return type`, `missing type`) for a token
+  that the code does contain → the claim is contradicted. Issue: "There are **zero `any`
+  occurrences** in the file", "The function signature is `async function loadFranchiseTimezone(
+  franchiseId: number): Promise<string>` — declared one line above".
+- **S5 — No unsupported convention claims.** A comment that asserts a project convention or
+  standard ("violates project standards", "against the project convention", "does not follow
+  the existing pattern", "codebase style") must cite a repository path or a measured count in
+  the same comment; otherwise the finding is dropped. Issue: "If a comment says 'violates
+  project standards', make it cite the file and the count, or do not say it."
+- **S6 — No re-emission across pushes.** A posted inline comment carries a hidden
+  fingerprint marker `<!-- gemini-review-fp:<sha1 of file + normalized comment> -->`. Before
+  posting, findings whose fingerprint matches any review comment already on the PR (any
+  earlier commit, including outdated ones) or an earlier finding of the same run are
+  suppressed. Issue: "Do not re-post a finding that was already posted or answered on the
+  same line on a later push."
+- **S7 — Unparseable output fails the check.** When no chunk yields a readable JSON verdict
+  the run reports `Review unavailable — the model response could not be parsed` **and exits
+  non-zero** (input `fail_on_unparseable`, default `true`). Partially unreadable runs keep the
+  readable findings, state how many chunks were unreadable, and do not fail. Issue:
+  "One run reported `⚠️ Review unavailable — the model response could not be parsed` and the
+  check still concluded success."
+- **S8 — Confidence gate.** Items may carry `confidence` (`high|medium|low` or `0..1`).
+  Findings whose explicit confidence is below `min_confidence` (input default `0.5`, CLI
+  `--min-confidence`) are suppressed; findings without a confidence field are kept, so the
+  feature is inert for models that ignore it. `high`=0.9, `medium`=0.6, `low`=0.3.
+- **S9 — Prompt, inputs and docs.** `REVIEW_SYSTEM_PROMPT` requires `evidence` and
+  `confidence`, forbids unverified claims and uncited convention claims, and states that a
+  default value (`??`, `||`) does not fix a present-but-invalid value. `action.yml` gains
+  `min_confidence` and `fail_on_unparseable`; README documents them; existing outputs
+  (`entire_prompt_body`, `review_result`) and `review_level` filtering are unchanged.
+
+## Tasks
+
+| ID | Spec | Route | Status | Evidence |
+| --- | --- | --- | --- | --- |
+| T1 | S2 | inline | done | `code_reviewer/diff_index.py`, `test/test_diff_index.py` |
+| T2 | S3 | inline | done | `evidence`/`confidence` schema + `code_reviewer/finding_verifier.py` |
+| T3 | S3,S4,S5 | inline | done | `finding_verifier` drops: evidence mismatch, satisfied/no-op, contradicted absence, uncited convention |
+| T4 | S6 | inline | done | `finding_fingerprint` + `get_posted_finding_fingerprints` |
+| T5 | S1,S7 | inline | done | SHA in summary/prompt, `fail_on_unparseable` exit code |
+| T6 | S8 | inline | done | `min_confidence` filter, parser normalization |
+| T7 | S9 | inline | done | prompt rules, `action.yml` inputs, README |
+| T8 | all | inline | done | full suite + quality gates, work-unit commits |
+
+Risk: item 3 (the review pipeline is shared by every consumer of the action; CLI flags and
+the `review_result` output are contracts others read) and item 6 (behaviour changes rely on
+new tests rather than an existing suite).
+
+## Log
+
+**L1** (user request, verbatim)
+
+> implementa el issue https://github.com/Stone-IT-Cloud/gemini-code-review-action/issues/67
+
+**L2** (user instruction, verbatim)
+
+> usa tdd y rdd
+
+**L3** (issue #67 requirements, verbatim excerpts used as specs)
+
+> 1. **Review the SHA the run is about**, and state it in the output.
+> 2. **Verify each claim against the file before posting**: does the `any` exist, is the return type declared, does the anchored line contain the subject. Drop what cannot be located.
+> 3. **Do not assert project conventions without evidence.** If a comment says "violates project standards", make it cite the file and the count, or do not say it.
+> 4. **Do not re-post a finding that was already posted or answered on the same line** on a later push.
+> 5. **Do not present a patch that does not fix the stated bug.** One suggestion was `?? "UTC"` for a crash caused by a value that is present but invalid — nullish coalescing cannot catch that.
+> 6. **Fail the check when the model output cannot be parsed**, instead of reporting success.
+> 7. Consider a confidence field, and suppressing findings below a threshold rather than labelling uncertain guesses `[CRITICAL]`.
+
+**L4** (exploration evidence) No changed-line parser existed; `create_inline_review_comments`
+posted any `line` with no diff validation (GitHub 422 → silent `failed`); `run_review` never
+saw the commit SHA; review memory only stores human `rejected`/`wont-fix` decisions, so it
+cannot suppress a re-posted finding.
+
+**L5** (slice boundaries, chosen at commit time) Five work-unit commits on
+`fix/review-precision`, each with its tests and docs:
+
+| Commit | Slice | Authored lines |
+| --- | --- | --- |
+| `ea89320` | diff index (T1) | 442 |
+| `2268228` | finding verifier (T3) | 615 |
+| `1d2396d` | cross-push de-duplication (T4) | 276 |
+| `6b825e9` | reviewed SHA + confidence gate + unparseable gate (T2, T5, T6) | ~620 |
+| `038d938` | prompt contract + action inputs + README (T7) | ~90 |
+
+Slices 1-2 and slice 4 exceed the ~400-line review budget by design: the
+verifier and its 26 tests are one unit (module without tests is not reviewable),
+and the SHA/confidence/parse gates all live in the same `main()` pipeline. Each
+high-risk slice (`Risk: item 3`) has its own commit so native review can take it
+alone.
+
+**L6** (verification evidence) `.venv/bin/python3.14 -m pytest test/ -q` on the
+finished branch: **463 passed, 3 failed, 8 errors** — identical failure set to
+the pre-branch baseline (369 passed), i.e. no regression and +94 new tests.
+Pre-existing and unrelated: `test_anthropic_client.py` and `test_openai_client.py`
+factory assertions (shell `OPENAI_BASE_URL` leakage) and `test_gemini_client.py`
+collection errors (google-genai API drift). `black --check` clean for every
+touched file; `mypy --python-executable .venv/bin/python3.14 code_reviewer/` →
+"Success: no issues found in 41 source files"; pre-commit (ruff, black, mypy,
+xenon, bandit, EOF/whitespace, actionlint/yamllint) passed on each commit.
+Not mine and left alone: `test/test_context_scanner.py` is not black-formatted on
+`main` (last touched in `5dd78ea`).
+
+**L7** (delegation) T7 (prompt contract, action inputs, README) was delegated to
+`gentle-ai-worker` at the context backstop. It flagged a fourth full-suite
+failure, `test_local_mode.py::test_local_mode_with_critical_issues_exits_1`,
+caused by this branch: the test's hunk-less diff made every finding
+`unlocatable_anchor`. Resolved in `finding_verifier._assess` — a file the diff
+gives no line information about is kept as reported (nothing can prove it
+wrong), pinned by `TestFileWithoutHunks`.

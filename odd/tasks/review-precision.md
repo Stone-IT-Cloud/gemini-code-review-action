@@ -187,3 +187,26 @@ same 3 failed / 8 pre-existing errors, black/mypy/xenon/pre-commit clean), but
 this candidate has **no approved review outcome**. Correcting again is not
 allowed inside this lineage (one bounded correction, already rejected), and a
 fresh review needs a new, smaller candidate or the RDD decision of the maintainer.
+
+**L10** (delivery, PR #68) Branch pushed and PR opened against `main`
+("fix(review): verify findings against the code before posting (#67)",
+`Fixes #67`). Checks on the first push: `tests` pass, `review` pass,
+`security/snyk` pass.
+
+- **Copilot as reviewer: unavailable.** `gh pr edit --add-reviewer copilot-pull-request-reviewer`
+  reports it is not a collaborator, `Copilot`/`copilot` are silently ignored, and
+  GraphQL `suggestedReviewers` is empty — Copilot code review is not enabled or
+  not available for this repository, so no Copilot suggestions exist to review.
+- **The action's own review of the PR** (`review` job, `github-actions[bot]`)
+  produced exactly one inline suggestion: use `get_review_comments()` instead of
+  `get_comments()`. The premise is wrong — PyGithub's `PullRequest.get_comments()`
+  documents "this only returns review comments" and delegates to
+  `get_review_comments()` — but the change is right, so it was accepted in
+  `2f6e4ff` for both call sites.
+- **Validator follow-ups implemented** in `851465b`, each with a test that failed
+  first: negation only next to the demand ("You should not use `MD5`" covered,
+  "Use X to avoid boilerplate" no longer bypasses), every parameter needs a
+  `: Type` (optional and rest parameters are untyped), added lines outrank
+  identical context when there is no usable reported line, code spans kept
+  verbatim while prose emphasis is stripped, and `[{"error": ...}]` no longer
+  counts as a verdict.

@@ -19,6 +19,7 @@ from loguru import logger
 
 from code_reviewer.review_parser import (
     _unwrap_review_dict,
+    _validate_review_item,
     parse_review_response,
     recover_json_objects,
     strip_markdown_fences,
@@ -131,8 +132,8 @@ def _is_unparseable_json(text: str | None) -> bool:
 
 
 def _has_any_item(items: list) -> bool:
-    """True for an explicit "no findings" answer or at least one object item."""
-    return not items or any(isinstance(item, dict) and item for item in items)
+    """True for an explicit "no findings" answer or at least one usable item."""
+    return not items or any(_validate_review_item(item) for item in items)
 
 
 def _carries_verdict(text: str | None) -> bool:

@@ -134,3 +134,17 @@ class TestCodeSpanWhitespaceIsSignificant:
         assert finding_fingerprint("pkg/a.py", "Reset `retry_count` now") != finding_fingerprint(
             "pkg/a.py", "Reset `retrycount` now"
         )
+
+
+class TestCodeSpansAreLiteral:
+    """Markdown inside a code span is part of the claim, outside it is noise."""
+
+    def test_bold_marker_inside_a_code_span_is_significant(self):
+        assert finding_fingerprint("pkg/a.py", "Dereference `*ptr` here") != finding_fingerprint(
+            "pkg/a.py", "Dereference `ptr` here"
+        )
+
+    def test_prose_emphasis_does_not_change_the_fingerprint(self):
+        assert finding_fingerprint("pkg/a.py", "Reset the _counter_ now") == finding_fingerprint(
+            "pkg/a.py", "Reset the counter now"
+        )

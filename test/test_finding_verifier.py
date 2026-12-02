@@ -400,3 +400,42 @@ class TestNativeReviewCorrections:
         result = _verify([_item(file="pkg/h.py", line=1, suggestion=suggestion)], diff=KEY_WHITESPACE_DIFF)
 
         assert len(result.kept) == 1
+
+
+CONTEXT_BEFORE_ADDED_DIFF = (
+    "diff --git a/pkg/o.py b/pkg/o.py\n--- a/pkg/o.py\n+++ b/pkg/o.py\n@@ -1,3 +1,4 @@\n"
+    " def a():\n     return False\n+    return False\n     tail = 1\n"
+)
+
+
+class TestFollowUpsFromTargetedValidation:
+    """The criteria the targeted validator left open after the correction."""
+
+    def test_should_not_use_is_covered_by_the_negation_guard(self, tmp_path):
+        root = _source_root(tmp_path, NEGATED_SOURCE)
+        comment = "You should not use `MD5` for password hashing; hash with argon2."
+
+        assert len(_verify([_item(line=2, comment=comment)], root=root).kept) == 1
+
+    def test_avoid_after_the_verb_does_not_bypass_the_check(self, tmp_path):
+        root = _source_root(tmp_path, ANNOTATED_SOURCE)
+        comment = "Use `ReadonlyMap<number, number | null>` in generateHtml to avoid boilerplate."
+
+        assert _verify([_item(line=2, comment=comment)], root=root).reasons() == ["already_satisfied"]
+
+    def test_untyped_rest_parameter_is_not_annotated(self, tmp_path):
+        root = _source_root(tmp_path, "function collect(...args) {\n    return args.length;\n}\n")
+        comment = "The loop uses implicit `any` types for the row ids."
+
+        assert len(_verify([_item(line=2, comment=comment)], root=root).kept) == 1
+
+    def test_optional_parameter_without_a_type_is_not_annotated(self, tmp_path):
+        root = _source_root(tmp_path, "function parse(value?, limit: number) {\n    return limit;\n}\n")
+        comment = "The mapping loop uses implicit `any` types for the row ids."
+
+        assert len(_verify([_item(line=2, comment=comment)], root=root).kept) == 1
+
+    def test_added_line_outranks_identical_context_without_a_reported_anchor(self):
+        result = _verify([_item(file="pkg/o.py", line=0, evidence="return False")], diff=CONTEXT_BEFORE_ADDED_DIFF)
+
+        assert [item["line"] for item in result.kept] == [3]

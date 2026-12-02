@@ -38,10 +38,13 @@ REASON_UNCITED_CONVENTION = "uncited_convention"
 REASON_NO_OP_SUGGESTION = "no_op_suggestion"
 
 _ADD_INTENT_RE = re.compile(
-    r"\b(?:add|adds|adding|declare|declares|declare|annotate|specify|use|uses|"
-    r"missing|lacks?|without|needs?|should\s+be|prefer)\b",
+    r"\b(?:add|adds|adding|declare|declares|annotate|specify|use|uses|" r"missing|lacks?|needs?|should\s+be|prefer)\b",
     re.IGNORECASE,
 )
+# A negation only matters next to the demand it negates ("Do not use X" asks for
+# removal; "Use X to avoid boilerplate" is still an affirmative recommendation).
+_NEGATION_RE = re.compile(r"\b(?:not|never|avoid|stop|without)\b|n't", re.IGNORECASE)
+_NEGATION_WINDOW = 24
 _QUOTED_TOKEN_RE = re.compile(r"`([^`]{2,80})`")
 _TYPE_KEYWORDS = frozenset(
     {"Promise", "Readonly", "ReadonlyMap", "ReadonlyArray", "Record", "Partial", "Optional", "Map", "Set", "Array"}
@@ -73,10 +76,6 @@ _RETURN_TYPE_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _ANY_TOKEN_RE = re.compile(r"\bany\b", re.IGNORECASE)
-_NEGATED_ADVICE_RE = re.compile(
-    r"\b(?:do not|don't|never|avoid|stop|remove|replace|instead of)\b",
-    re.IGNORECASE,
-)
 _ARROW_RETURN_RE = re.compile(r"\)[ \t]*->")
 _TYPED_SIGNATURE_RE = re.compile(r"\)[ \t]*:[ \t]*[A-Za-z_][\w<>\[\]|,. ]*[ \t]*\{")
 _DECLARATION_RE = re.compile(
@@ -193,7 +192,8 @@ def _resolve_anchor(item: dict, file_diff: FileDiff) -> int | None:
     if not occurrences:
         return valid_reported
     if valid_reported is None:
-        return occurrences[0]
+        added_occurrences = [number for number in occurrences if number in file_diff.added]
+        return (added_occurrences or occurrences)[0]
     return min(occurrences, key=lambda number: (abs(number - valid_reported), number))
 
 
@@ -310,7 +310,7 @@ def _asks_for_code_already_present(comment: str, region: str) -> bool:
     A replacement claim quotes the type to replace as well as the new one, so a
     single already-present token must not satisfy the demand (S4a).
     """
-    if not _ADD_INTENT_RE.search(comment) or _NEGATED_ADVICE_RE.search(comment):
+    if not _ADD_INTENT_RE.search(comment) or _negates_the_demand(comment):
         # "Do not use `MD5`" asks for a removal: the token being present is the
         # reason to report it, not a reason to drop the finding.
         return False
@@ -333,6 +333,15 @@ def _asserts_contradicted_absence(comment: str, region: str) -> bool:
     return bool(_RETURN_TYPE_CLAIM_RE.search(comment) and _has_return_annotation(region))
 
 
+def _negates_the_demand(comment: str) -> bool:
+    """Whether a negation sits immediately before a demand in *comment*."""
+    for match in _ADD_INTENT_RE.finditer(comment):
+        window = comment[max(0, match.start() - _NEGATION_WINDOW) : match.start()]
+        if _NEGATION_RE.search(window):
+            return True
+    return False
+
+
 def _parameters_are_annotated(region: str) -> bool:
     """Whether every parameter of the first signature carries a type.
 
@@ -344,9 +353,10 @@ def _parameters_are_annotated(region: str) -> bool:
         return False
     for raw in signature.group(1).split(","):
         parameter = raw.strip()
-        if not parameter or parameter in ("self", "cls") or parameter.startswith(("*", "...")):
+        if not parameter or parameter in ("self", "cls"):
             continue
-        if ":" not in parameter and "?" not in parameter:
+        if ":" not in parameter:
+            # Optional (`value?`) or rest (`...args`) parameters are still untyped.
             return False
     return True
 

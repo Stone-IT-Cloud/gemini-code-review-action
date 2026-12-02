@@ -384,3 +384,10 @@ class TestJsonShapedNonVerdicts:
 
     def test_empty_array_is_an_explicit_clean_verdict(self):
         assert not summarize_parse_outcome(["[]"]).failed
+
+
+class TestObjectArrayWithoutItems:
+    """An array of objects that carry no finding is not a verdict."""
+
+    def test_object_array_without_findings_is_not_a_verdict(self):
+        assert summarize_parse_outcome(['[{"error": "quota exceeded"}]']).failed

@@ -30,16 +30,22 @@ MARKER_RE = re.compile(re.escape(MARKER_OPEN) + r"([0-9a-f]{40})" + re.escape(MA
 
 _SUGGESTION_FENCE_PREFIX = "```suggestion"
 _SEVERITY_PREFIX_RE = re.compile(r"^\s*\*\*\[[A-Z]+\]\*\*\s*")
-# Only markdown delimiters are noise: "_" is part of identifiers
-# (retry_count vs retrycount are different claims).
-_MARKDOWN_NOISE_RE = re.compile(r"[*`]")
+# Markdown emphasis is noise only in prose: inside a code span every character
+# belongs to the claim (`retry_count`, `*ptr`).
+_MARKDOWN_NOISE_RE = re.compile(r"[*_]")
 
 
 def _normalize_comment(comment: str) -> str:
-    """Reduce a comment to the claim it makes, ignoring formatting noise."""
+    """Reduce a comment to the claim it makes, ignoring formatting noise.
+
+    Markdown emphasis is stripped from prose only; a code span is kept verbatim
+    because ``retry_count``, ``retrycount`` and ``*ptr`` are different claims.
+    """
     text = (comment or "").lower()
-    text = _MARKDOWN_NOISE_RE.sub("", text)
-    text = re.sub(r"\s+", " ", text).strip()
+    parts = text.split("`")
+    for index in range(0, len(parts), 2):
+        parts[index] = _MARKDOWN_NOISE_RE.sub("", parts[index])
+    text = re.sub(r"\s+", " ", "".join(parts)).strip()
     return text.rstrip(".!?:;,")
 
 

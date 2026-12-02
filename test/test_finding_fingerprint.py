@@ -99,7 +99,7 @@ class TestPostedFingerprints:
 
     def _github(self, comments):
         repo = MagicMock()
-        repo.get_pull.return_value.get_comments.return_value = comments
+        repo.get_pull.return_value.get_review_comments.return_value = comments
         client = MagicMock()
         client.get_repo.return_value = repo
         return client

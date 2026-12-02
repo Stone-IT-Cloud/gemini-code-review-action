@@ -205,7 +205,7 @@ def get_all_pr_comments_text(github_token: str, github_repository: str, pull_req
         pr = repo.get_pull(pull_request_number)
 
         issue_comments = list(pr.as_issue().get_comments())
-        review_comments = list(pr.get_comments())
+        review_comments = list(pr.get_review_comments())
         reviews_list = list(pr.get_reviews())
 
         lines: list[str] = []
@@ -255,7 +255,7 @@ def get_posted_finding_fingerprints(
         g = Github(auth=Auth.Token(github_token))
         try:
             repo = g.get_repo(github_repository)
-            comments = repo.get_pull(pull_request_number).get_comments()
+            comments = repo.get_pull(pull_request_number).get_review_comments()
             fingerprints: set[str] = set()
             for comment in comments:
                 body = getattr(comment, "body", "") or ""

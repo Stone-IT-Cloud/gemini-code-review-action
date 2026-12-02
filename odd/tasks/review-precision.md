@@ -154,3 +154,36 @@ pre-existing set as before the branch (369 passed), i.e. +109 tests and no
 regression. `black --check` clean for every touched file (one pre-existing
 unformatted file left alone), `mypy` "no issues found in 41 source files",
 `xenon --max-absolute B` exit 0, and pre-commit green on all seven commits.
+
+**L9** (native review: escalated — human decision required) The native review of
+`origin/main..HEAD` (tier high, 2628 original lines, correction budget 200) ran
+four lenses plus a refuter and raised 7 CRITICAL "introduced" findings, all of
+which were corrected in `acc5084` (200 correction lines). The targeted validator
+then **rejected** that correction (`escalation.cause = targeted_validator_rejected`),
+so the lineage `review-b039d8a56817a3c6` is in state `escalated` with
+`next_transition = stop / native_stop_required`. No further lifecycle step was
+taken: only a maintainer inspection is offered
+(`gentle-ai review repair --cwd=<root> --contract=gentle-ai.review-integration/v2 --preflight=true`,
+read-only, authorizes nothing), or disabling RDD for this clone.
+
+Validator evidence, verbatim in substance, still open:
+
+- `original_criteria.passed: false` — R1-001 ("You should not use `MD5`" is not
+  covered by the negation guard), R3-001 (`[{"error": "..."}]` still counts as a
+  verdict), R3-005 (a `?` is treated as proof of a type, rest parameters are
+  skipped even when untyped), R3-007 (asterisks inside code spans are still
+  stripped).
+- `correction_regression.passed: false` — REG-001 "avoid" inside affirmative
+  advice bypasses the satisfied check; REG-002 without a reported anchor the
+  lowest-numbered occurrence wins, so unchanged context can outrank the added
+  line; REG-003 `function collect(...args)` is treated as fully annotated;
+  REG-004 preserving underscores everywhere also preserves prose emphasis
+  (`_counter_` vs `counter`) and breaks de-duplication; REG-005 the marker for
+  comments containing code-span underscores changes, so an unchanged finding can
+  be reposted once.
+
+Consequence for delivery: the branch is complete and green (487 passed, plus the
+same 3 failed / 8 pre-existing errors, black/mypy/xenon/pre-commit clean), but
+this candidate has **no approved review outcome**. Correcting again is not
+allowed inside this lineage (one bounded correction, already rejected), and a
+fresh review needs a new, smaller candidate or the RDD decision of the maintainer.

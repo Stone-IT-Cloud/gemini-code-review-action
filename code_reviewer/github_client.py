@@ -19,6 +19,12 @@ import requests
 from github import Auth, Github
 from loguru import logger
 
+from code_reviewer.finding_fingerprint import (
+    append_fingerprint,
+    comment_text_from_body,
+    extract_fingerprints,
+    finding_fingerprint,
+)
 from code_reviewer.utils import create_suggestion_fence
 
 
@@ -88,6 +94,9 @@ def create_inline_review_comments(
         suggestion = item.get("suggestion")
         if suggestion:
             body += create_suggestion_fence(suggestion)
+
+        # Mark the claim so a later push does not post it again (S6).
+        body = append_fingerprint(body, finding_fingerprint(str(item.get("file") or ""), comment_text))
 
         # Prepare API request data
         data = {
@@ -220,3 +229,45 @@ def get_all_pr_comments_text(github_token: str, github_repository: str, pull_req
         return joined
     finally:
         g.close()
+
+
+def get_posted_finding_fingerprints(
+    github_token: str,
+    github_repository: str,
+    pull_request_number: int,
+) -> set[str]:
+    """Fingerprints of findings this action already commented on the PR.
+
+    Reads every review comment, including outdated ones from earlier commits,
+    so a later push cannot re-post a claim that is already on the PR. Any API
+    or network failure degrades to an empty set: de-duplication is skipped
+    rather than failing the review.
+
+    Args:
+        github_token: GitHub API token
+        github_repository: Repository in format owner/repo
+        pull_request_number: Pull request number
+
+    Returns:
+        Fingerprints already present on the pull request.
+    """
+    try:
+        g = Github(auth=Auth.Token(github_token))
+        try:
+            repo = g.get_repo(github_repository)
+            comments = repo.get_pull(pull_request_number).get_comments()
+            fingerprints: set[str] = set()
+            for comment in comments:
+                body = getattr(comment, "body", "") or ""
+                fingerprints |= extract_fingerprints(body)
+                legacy_text = comment_text_from_body(body)
+                path = getattr(comment, "path", "") or ""
+                if path and legacy_text:
+                    fingerprints.add(finding_fingerprint(path, legacy_text))
+            logger.info(f"Found {len(fingerprints)} fingerprint(s) from existing review comments")
+            return fingerprints
+        finally:
+            g.close()
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning(f"Could not read existing review comments for de-duplication: {exc}")
+        return set()

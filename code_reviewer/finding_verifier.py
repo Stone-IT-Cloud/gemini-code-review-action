@@ -47,7 +47,11 @@ _TYPE_KEYWORDS = frozenset(
     {"Promise", "Readonly", "ReadonlyMap", "ReadonlyArray", "Record", "Partial", "Optional", "Map", "Set", "Array"}
 )
 _CITATION_RE = re.compile(
-    r"\b[\w.-]+/[\w./-]+" r"|\b\d+\b" r"|\b\w+\.(?:py|ts|tsx|js|jsx|mjs|cjs|go|java|rb|php|rs|kt|cs|swift)\b",
+    r"\b[\w.-]+/[\w./-]+"
+    r"|\b[\w-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|go|java|rb|php|rs|kt|cs|swift|md|yml|yaml|toml|json|txt|ini|cfg|xml|html|css|scss)\b"
+    r"|\b\d+\s+of\b"
+    r"|\b\d+\s*/\s*\d+\b"
+    r"|\b\d+\s+(?:files|modules|handlers|exports|calls|occurrences|places|times|lines|usages)\b",
     re.IGNORECASE,
 )
 _CONVENTION_RE = re.compile(
@@ -69,6 +73,7 @@ _RETURN_TYPE_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _ANY_TOKEN_RE = re.compile(r"\bany\b", re.IGNORECASE)
+_TYPE_ANNOTATION_RE = re.compile(r":\s*[A-Za-z_\[][\w.<>\[\]|, ]*(?=[,)=;{}\n]|$)|\)\s*->")
 _ARROW_RETURN_RE = re.compile(r"\)[ \t]*->")
 _TYPED_SIGNATURE_RE = re.compile(r"\)[ \t]*:[ \t]*[A-Za-z_][\w<>\[\]|,. ]*[ \t]*\{")
 _DECLARATION_RE = re.compile(
@@ -170,14 +175,20 @@ def _assess(item: dict, diff_index: DiffIndex, repo_root: str | None) -> tuple[d
 
 
 def _resolve_anchor(item: dict, file_diff: FileDiff) -> int | None:
-    """Anchor on the reported line, or relocate it to the evidence line."""
+    """Anchor on the quoted evidence line, else on the reported RIGHT-side line.
+
+    The evidence is the subject of the finding, so it wins over a reported line
+    that merely happens to exist in the diff (S2).
+    """
+    probe = _evidence_probe(item.get("evidence"))
+    if probe:
+        located = file_diff.find_line(probe)
+        if located is not None:
+            return located
     reported = item.get("line")
     if isinstance(reported, int) and reported in file_diff.right_lines():
         return reported
-    probe = _evidence_probe(item.get("evidence"))
-    if not probe:
-        return None
-    return file_diff.find_line(probe)
+    return None
 
 
 def _evidence_probe(evidence: object) -> str:
@@ -288,11 +299,16 @@ def _is_type_token(token: str) -> bool:
 
 
 def _asks_for_code_already_present(comment: str, region: str) -> bool:
-    """True when the comment demands a type the enclosing symbol already declares."""
+    """True when every type the comment quotes already exists in the region.
+
+    A replacement claim quotes the type to replace as well as the new one, so a
+    single already-present token must not satisfy the demand (S4a).
+    """
     if not _ADD_INTENT_RE.search(comment):
         return False
     normalized_region = _normalize_ws(region)
-    return any(_is_type_token(token) and _normalize_ws(token) in normalized_region for token in _quoted_tokens(comment))
+    tokens = [token for token in _quoted_tokens(comment) if _is_type_token(token)]
+    return bool(tokens) and all(_normalize_ws(token) in normalized_region for token in tokens)
 
 
 def _has_return_annotation(region: str) -> bool:
@@ -302,9 +318,16 @@ def _has_return_annotation(region: str) -> bool:
 
 def _asserts_contradicted_absence(comment: str, region: str) -> bool:
     """True when the comment claims an absence the region's code contradicts."""
-    if _ANY_CLAIM_RE.search(comment) and not _ANY_TOKEN_RE.search(region):
+    if _ANY_CLAIM_RE.search(comment) and _has_type_annotations(region) and not _ANY_TOKEN_RE.search(region):
+        # Only typed code can contradict an implicit-`any` claim: untyped code
+        # really is untyped, and the absence of the literal token proves nothing.
         return True
     return bool(_RETURN_TYPE_CLAIM_RE.search(comment) and _has_return_annotation(region))
+
+
+def _has_type_annotations(region: str) -> bool:
+    """Whether the region declares any type annotation (`: Type`) or arrow return."""
+    return bool(_TYPE_ANNOTATION_RE.search(region))
 
 
 def _is_uncited_convention(comment: str) -> bool:

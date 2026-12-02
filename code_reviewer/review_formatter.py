@@ -129,6 +129,26 @@ def _is_unparseable_json(text: str | None) -> bool:
     return cleaned.startswith(("[", "{")) and not _is_json_payload(text)
 
 
+def _carries_verdict(text: str | None) -> bool:
+    """Whether *text* is a JSON review verdict rather than prose or an empty object.
+
+    A prose answer and an empty object carry no verdict, so a run whose every
+    chunk looks like that produced nothing readable (S7). An empty array is a
+    readable "nothing found" verdict and stays readable.
+    """
+    cleaned = strip_markdown_fences(text or "").strip()
+    if not cleaned.startswith(("[", "{")) or not _is_json_payload(text):
+        return False
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError:
+        # Recoverable objects were already found by _is_json_payload.
+        return True
+    if isinstance(payload, dict):
+        return bool(payload)
+    return isinstance(payload, list)
+
+
 @dataclass(frozen=True)
 class ParseOutcome:
     """How many model chunks produced a readable verdict."""
@@ -150,7 +170,7 @@ class ParseOutcome:
 def summarize_parse_outcome(chunked_reviews: list[str]) -> ParseOutcome:
     """Count how many chunks carried a readable JSON verdict."""
     total = len(chunked_reviews)
-    unreadable = sum(1 for text in chunked_reviews if not _is_json_payload(text))
+    unreadable = sum(1 for text in chunked_reviews if not _carries_verdict(text))
     return ParseOutcome(total=total, readable=total - unreadable, unreadable=unreadable)
 
 
@@ -285,12 +305,16 @@ def _structured_body(
     if any_parsed:
         body, items = _fallback_from_summary(summarized_review, min_severity)
         return body, items, False
+    if not chunked_reviews:
+        return "", [], False
 
-    raw_text = "\n".join(chunked_reviews) if chunked_reviews else ""
+    raw_text = "\n".join(chunked_reviews)
     if _is_unparseable_json(raw_text):
         logger.warning("Model returned JSON that could not be parsed; suppressing the raw payload")
-        return "", [], True
-    return raw_text, [], False
+    else:
+        logger.warning("Model produced prose instead of a JSON verdict; suppressing the raw payload")
+    # Prose is not a verdict: say the review is unavailable instead of echoing it.
+    return "", [], True
 
 
 def _fallback_from_summary(summarized_review: str, min_severity: str) -> tuple[str, list[dict]]:
@@ -308,6 +332,24 @@ def _fallback_from_summary(summarized_review: str, min_severity: str) -> tuple[s
     return "\n\n".join(_format_item_line(item) for item in items), items
 
 
+def _unavailable_comment(commit_hash: str | None) -> str:
+    """State that no verdict was read, naming the commit the run covers."""
+    header = f"{_review_header(commit_hash)}\n\n" if commit_hash else ""
+    return f"{header}{UNPARSED_SUMMARY}\n\n---\n\n{UNPARSED_NOTICE}"
+
+
+def _selected_body(items: list[dict]) -> str:
+    """Render exactly the findings the caller selected."""
+    return "\n\n".join(_format_item_line(item) for item in items)
+
+
+def _wrap_selected(body: str, summarized_review: str, chunked_reviews: list[str]) -> str:
+    """Wrap a multi-chunk review in <details>, never echoing a raw payload."""
+    if len(chunked_reviews) > 1 and body.strip() and not _is_json_payload(summarized_review):
+        return f"<details>\n    <summary>{summarized_review}</summary>\n    {body}\n    </details>"
+    return body
+
+
 def format_review_comment(
     summarized_review: str,
     chunked_reviews: list[str],
@@ -316,6 +358,7 @@ def format_review_comment(
     commit_hash: str | None = None,
     dropped: dict[str, int] | None = None,
     repeated: int = 0,
+    items: list[dict] | None = None,
 ) -> str:
     """Format reviews, parsing structured JSON when possible.
 
@@ -328,16 +371,23 @@ def format_review_comment(
         commit_hash: Commit the run covers, stated in the summary header.
         dropped: Counts of findings verification refused, keyed by reason.
         repeated: Findings already posted on this pull request.
+        items: Findings the caller already selected. When given, the body is
+              built from exactly these items and nothing is re-parsed.
 
     Returns:
         Formatted review comment string. Raw JSON is never echoed back.
     """
-    structured_body, all_items, unparsed = _structured_body(chunked_reviews, summarized_review, min_severity)
+    if items is None:
+        structured_body, all_items, unparsed = _structured_body(chunked_reviews, summarized_review, min_severity)
+        body = _wrap_body(structured_body, summarized_review, chunked_reviews)
+    else:
+        all_items = list(items)
+        unparsed = summarize_parse_outcome(chunked_reviews).failed
+        body = _wrap_selected(_selected_body(all_items), summarized_review, chunked_reviews)
     if unparsed:
         # Say what happened instead of echoing a payload we could not read.
-        return f"{UNPARSED_SUMMARY}\n\n---\n\n{UNPARSED_NOTICE}"
+        return _unavailable_comment(commit_hash)
 
-    body = _wrap_body(structured_body, summarized_review, chunked_reviews)
     if diff is not None:
         summary = build_review_summary(
             all_items=all_items,

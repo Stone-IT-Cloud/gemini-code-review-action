@@ -276,6 +276,72 @@ class TestDropReporting:
         assert len(result.kept) == 1
 
 
+class TestEvidenceDecidesTheAnchor:
+    """S2: the quoted evidence outranks a reported line that happens to be in the diff."""
+
+    def test_right_side_anchor_must_match_quoted_line(self):
+        result = _verify([_item(line=2, evidence="total += rows.count")])
+
+        assert [item["line"] for item in result.kept] == [3]
+
+
+REPLACEMENT_COMMENT = "Use `ReadonlyMap<string, number>` instead of `Map<string, number>` as in `src/types.ts`."
+
+REPLACEMENT_SOURCE = """\
+function render(rows: Map<string, number>) {
+    return rows;
+}
+"""
+
+
+class TestReplacementClaims:
+    """S4a: only a claim whose every quoted type already exists is satisfied."""
+
+    def test_replacement_claim_can_quote_the_existing_type_and_a_path(self, tmp_path):
+        root = _source_root(tmp_path, REPLACEMENT_SOURCE)
+
+        result = _verify([_item(line=2, comment=REPLACEMENT_COMMENT)], root=root)
+
+        assert len(result.kept) == 1
+
+
+class TestCitationDetection:
+    """S5: a citation is a path, a filename, or a measured count, not any number."""
+
+    def test_http_status_is_not_a_convention_citation(self):
+        comment = "This violates project standards; it returns HTTP 500."
+
+        result = _verify([_item(line=3, comment=comment)])
+
+        assert result.reasons() == ["uncited_convention"]
+
+    def test_root_markdown_file_is_a_convention_citation(self):
+        comment = "This violates the project convention in `README.md`."
+
+        result = _verify([_item(line=3, comment=comment)])
+
+        assert len(result.kept) == 1
+
+
+UNTYPED_SOURCE = """\
+def format(value) {
+    return value;
+}
+"""
+
+
+class TestAbsenceClaimsOnUntypedCode:
+    """S4b: the implicit-`any` probe needs a typed region to contradict."""
+
+    def test_implicit_any_claim_on_untyped_code_is_kept(self, tmp_path):
+        root = _source_root(tmp_path, UNTYPED_SOURCE)
+        comment = "The mapping loop uses implicit `any` types for the row ids."
+
+        result = _verify([_item(line=2, comment=comment)], root=root)
+
+        assert len(result.kept) == 1
+
+
 class TestFileWithoutHunks:
     """A file the diff gives no line information about must not lose findings."""
 

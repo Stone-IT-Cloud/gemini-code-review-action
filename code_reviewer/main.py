@@ -589,6 +589,7 @@ def main(
         commit_hash=commit_hash,
         dropped=dropped,
         repeated=repeated,
+        items=filtered_items,
     )
     review_comment = _append_parse_notice(review_comment, outcome)
 
@@ -745,6 +746,16 @@ def _resolve_commit_hash() -> str:
     return result.stdout.strip()
 
 
+def _resolve_repo_root() -> str:
+    """Repository root of the checkout, so source lookups survive a subdirectory cwd."""
+    try:
+        result = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.debug(f"Could not resolve the repository root: {exc}")
+        return os.getcwd()
+    return result.stdout.strip() or os.getcwd()
+
+
 def _posted_fingerprints(context: _CiContext) -> set[str]:
     """Fingerprints already on the pull request; empty when unavailable."""
     if os.getenv("LOCAL") is not None or not (context.github_token and context.github_repo):
@@ -759,18 +770,23 @@ def _select_items(
     min_severity: str,
     min_confidence: float,
 ) -> tuple[list[dict], dict[str, int], int]:
-    """Parse, verify, de-duplicate, then filter the model's findings.
+    """Parse, verify, gate, filter, then de-duplicate the model's findings.
+
+    De-duplication runs last so an ineligible copy of a claim (below the
+    confidence gate or below the severity threshold) cannot suppress an
+    eligible copy of the same claim (S8).
 
     Returns:
         ``(items, dropped_counts, repeated_count)`` for the reviewer-facing summary.
     """
     items = _parse_all_items(chunked_reviews)
-    verification = verify_findings(items, build_diff_index(diff), repo_root=os.getcwd())
-    fresh, repeated = select_new_findings(verification.kept, _posted_fingerprints(context))
-    confident = filter_by_min_confidence(fresh, min_confidence)
+    verification = verify_findings(items, build_diff_index(diff), repo_root=_resolve_repo_root())
+    confident = filter_by_min_confidence(verification.kept, min_confidence)
+    eligible = filter_by_severity(confident, min_severity)
+    fresh, repeated = select_new_findings(eligible, _posted_fingerprints(context))
     if repeated:
         logger.info(f"Suppressed {len(repeated)} finding(s) already posted on this pull request")
-    return filter_by_severity(confident, min_severity), verification.drop_counts(), len(repeated)
+    return fresh, verification.drop_counts(), len(repeated)
 
 
 def _should_fail_on_parse(outcome: ParseOutcome, fail_on_unparseable: bool) -> bool:

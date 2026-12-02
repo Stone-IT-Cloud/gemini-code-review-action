@@ -12,6 +12,7 @@
 """Tests for the reviewed-commit banner and the unparseable-output gate."""
 
 import os
+import subprocess
 from unittest.mock import patch
 
 from click.testing import CliRunner
@@ -20,7 +21,9 @@ from code_reviewer.llm.base import LLMClient, LLMResponse
 from code_reviewer.llm.review import _build_prompt_parts, run_review
 from code_reviewer.main import (
     _append_parse_notice,
+    _CiContext,
     _resolve_commit_hash,
+    _select_items,
     _should_fail_on_parse,
     main,
 )
@@ -132,6 +135,16 @@ class TestParseOutcome:
         outcome = summarize_parse_outcome([PROSE, PROSE, f"[{VALID_ITEM}]"])
 
         assert "2 of 3" in outcome.notice()
+
+    def test_empty_object_is_not_a_review_verdict(self):
+        outcome = summarize_parse_outcome(["{}"])
+
+        assert outcome.failed
+
+    def test_verdict_array_with_one_item_is_readable(self):
+        outcome = summarize_parse_outcome([f"[{VALID_ITEM}]"])
+
+        assert (outcome.readable, outcome.failed) == (1, False)
 
 
 class TestShouldFailOnParse:
@@ -248,3 +261,113 @@ class TestCommitInPrompt:
         )
 
         assert "[Reviewed commit: abc1234]" in client.prompts[0]
+
+
+class TestProseOnlyReview:
+    """S7: a prose answer is not a review, and must not be echoed as one."""
+
+    def test_prose_only_review_reports_unavailable_with_sha(self):
+        body = format_review_comment(PROSE, [PROSE], diff=DIFF, commit_hash="abc1234def")
+
+        assert "@ abc1234" in body
+        assert "Review unavailable — the model response could not be parsed" in body
+        assert "No issues found" not in body
+        assert PROSE not in body
+
+
+class TestSelectedItems:
+    """S8: the posted body is built from the selected findings, nothing else."""
+
+    FIRST = '{"file": "pkg/a.py", "line": 1, "severity": "important", "comment": "First finding"}'
+    SECOND = '{"file": "pkg/a.py", "line": 2, "severity": "important", "comment": "Second finding"}'
+
+    def test_formatter_uses_the_selected_items_instead_of_reparsing(self):
+        selected = {"file": "pkg/a.py", "line": 2, "severity": "important", "comment": "Second finding"}
+
+        body = format_review_comment(
+            summarized_review="",
+            chunked_reviews=[f"[{self.FIRST}]", f"[{self.SECOND}]"],
+            min_severity="trivial",
+            items=[selected],
+        )
+
+        assert "Second finding" in body
+        assert "First finding" not in body
+
+    def test_no_selected_items_keeps_only_the_summary_header(self):
+        body = format_review_comment(
+            summarized_review="",
+            chunked_reviews=[f"[{self.FIRST}]"],
+            min_severity="trivial",
+            diff=DIFF,
+            commit_hash="abc1234def",
+            items=[],
+        )
+
+        assert "📋 Review:" in body
+        assert "First finding" not in body
+        assert "No issues found" in body
+
+    def test_no_selected_items_and_no_verdict_is_unavailable(self):
+        body = format_review_comment(PROSE, [PROSE], min_severity="trivial", items=[])
+
+        assert "Review unavailable — the model response could not be parsed" in body
+
+
+class TestConfidenceGateOrder:
+    """S8: an ineligible copy must not suppress an eligible copy of the claim."""
+
+    def test_low_confidence_copy_does_not_hide_an_eligible_copy(self):
+        low = VALID_ITEM.replace('"comment"', '"confidence": "low", "comment"')
+        high = VALID_ITEM.replace('"comment"', '"confidence": "high", "comment"')
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LOCAL", None)
+            items, _, _ = _select_items([f"[{low}, {high}]"], DIFF, _CiContext(), "trivial", 0.5)
+
+        assert [item["confidence"] for item in items] == [0.9]
+
+
+class TestRepoRootResolution:
+    """Source lookups must work when the process runs from a subdirectory."""
+
+    def test_repo_root_prefers_the_git_toplevel(self):
+        from code_reviewer.main import _resolve_repo_root
+
+        completed = subprocess.CompletedProcess(args=["git"], returncode=0, stdout="/repo/root\n", stderr="")
+
+        with patch("code_reviewer.main.subprocess.run", return_value=completed):
+            assert _resolve_repo_root() == "/repo/root"
+
+
+class TestSelectedItemsMultiChunk:
+    """The details wrapper survives when the caller selects the findings."""
+
+    SECOND = '{"file": "pkg/a.py", "line": 3, "severity": "critical", "comment": "Second finding"}'
+
+    def test_multi_chunk_selected_body_keeps_the_details_wrapper(self):
+        item = {"file": "pkg/a.py", "line": 3, "severity": "critical", "comment": "Second finding"}
+
+        body = format_review_comment(
+            summarized_review="summary text",
+            chunked_reviews=[f"[{VALID_ITEM}]", f"[{self.SECOND}]"],
+            diff=DIFF,
+            commit_hash="abc1234",
+            items=[item],
+        )
+
+        assert "<details>" in body
+        assert "Second finding" in body
+        assert "Total is not reset" not in body
+
+    def test_empty_selection_in_multi_chunk_run_echoes_no_prose(self):
+        body = format_review_comment(
+            summarized_review=PROSE,
+            chunked_reviews=[f"[{VALID_ITEM}]", f"[{self.SECOND}]"],
+            diff=DIFF,
+            commit_hash="abc1234",
+            items=[],
+        )
+
+        assert PROSE not in body
+        assert "<details>" not in body

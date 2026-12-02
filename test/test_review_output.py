@@ -391,3 +391,16 @@ class TestObjectArrayWithoutItems:
 
     def test_object_array_without_findings_is_not_a_verdict(self):
         assert summarize_parse_outcome(['[{"error": "quota exceeded"}]']).failed
+
+
+CLEAN_SENTINEL = (
+    '[{ "file": "", "line": 1, "severity": "TRIVIAL", "evidence": "", "confidence": "high",'
+    ' "comment": "No defects were found in the provided pull request changes." }]'
+)
+
+
+class TestCleanSentinelIsAVerdict:
+    """The prompt mandates this sentinel for a clean review; it is a verdict."""
+
+    def test_clean_sentinel_counts_as_readable(self):
+        assert not summarize_parse_outcome([CLEAN_SENTINEL]).failed

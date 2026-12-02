@@ -131,9 +131,18 @@ def _is_unparseable_json(text: str | None) -> bool:
     return cleaned.startswith(("[", "{")) and not _is_json_payload(text)
 
 
+def _is_verdict_item(item: object) -> bool:
+    """A usable finding, or the clean-sentinel item the prompt mandates."""
+    if not isinstance(item, dict):
+        return False
+    if _validate_review_item(item) is not None:
+        return True
+    return bool(str(item.get("comment") or "").strip())
+
+
 def _has_any_item(items: list) -> bool:
-    """True for an explicit "no findings" answer or at least one usable item."""
-    return not items or any(_validate_review_item(item) for item in items)
+    """True for an explicit "no findings" answer or at least one verdict item."""
+    return not items or any(_is_verdict_item(item) for item in items)
 
 
 def _carries_verdict(text: str | None) -> bool:

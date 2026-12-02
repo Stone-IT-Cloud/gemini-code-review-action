@@ -41,16 +41,23 @@ class FileDiff:
             return self.added[line]
         return self.context.get(line)
 
-    def find_line(self, needle: str) -> int | None:
-        """Return the first new-side line whose stripped text equals *needle*."""
+    def find_lines(self, needle: str) -> list[int]:
+        """Every new-side line whose stripped text equals *needle*, in order."""
         target = needle.strip()
         if not target:
-            return None
-        for line_map in (self.added, self.context):
-            for number, text in sorted(line_map.items()):
-                if text.strip() == target:
-                    return number
-        return None
+            return []
+        matches = {
+            number
+            for line_map in (self.added, self.context)
+            for number, text in line_map.items()
+            if text.strip() == target
+        }
+        return sorted(matches)
+
+    def find_line(self, needle: str) -> int | None:
+        """Return the first new-side line whose stripped text equals *needle*."""
+        matches = self.find_lines(needle)
+        return matches[0] if matches else None
 
 
 @dataclass(frozen=True)
@@ -64,7 +71,9 @@ class DiffIndex:
         return bool(self.files)
 
     def get(self, path: str) -> FileDiff | None:
-        """Look up a file by path, tolerating git prefixes and './'."""
+        """Look up a file by exact path first, then tolerating git prefixes."""
+        if path in self.files:
+            return self.files[path]
         return self.files.get(normalize_path(path))
 
     def paths(self) -> tuple[str, ...]:

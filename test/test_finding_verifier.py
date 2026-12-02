@@ -359,3 +359,44 @@ class TestFileWithoutHunks:
         result = _verify([_item(file="pkg/other.py", line=1)], diff=diff)
 
         assert result.reasons() == ["file_not_in_diff"]
+
+
+NEGATED_SOURCE = "import hashlib\n\ndef hash_password(value):\n    return hashlib.MD5(value)\n"
+
+DUPLICATE_LINES_DIFF = (
+    "diff --git a/pkg/dup.py b/pkg/dup.py\n--- a/pkg/dup.py\n+++ b/pkg/dup.py\n@@ -1,4 +1,6 @@\n"
+    " def first():\n     return False\n+    return False\n def second():\n+    return False\n     return False\n"
+)
+
+KEY_WHITESPACE_DIFF = (
+    "diff --git a/pkg/h.py b/pkg/h.py\n--- a/pkg/h.py\n+++ b/pkg/h.py\n"
+    '@@ -1,1 +1,1 @@\n+    key = headers["First  Name"]\n'
+)
+
+
+class TestNativeReviewCorrections:
+    """The CRITICAL findings raised by the native review of this branch."""
+
+    def test_negated_advice_is_not_already_satisfied(self, tmp_path):
+        root = _source_root(tmp_path, NEGATED_SOURCE)
+        comment = "Do not use `MD5` for password hashing; hash with bcrypt or argon2."
+
+        assert len(_verify([_item(line=2, comment=comment)], root=root).kept) == 1
+
+    def test_duplicate_evidence_keeps_the_reported_line(self):
+        result = _verify([_item(file="pkg/dup.py", line=6, evidence="return False")], diff=DUPLICATE_LINES_DIFF)
+
+        assert [item["line"] for item in result.kept] == [6]
+
+    def test_implicit_any_with_an_unannotated_parameter_is_kept(self, tmp_path):
+        root = _source_root(tmp_path, "function parse(v, limit: number) {\n    return v + limit;\n}\n")
+        comment = "The mapping loop uses implicit `any` types for the row ids."
+
+        assert len(_verify([_item(line=2, comment=comment)], root=root).kept) == 1
+
+    def test_collapsed_string_whitespace_is_not_a_no_op(self):
+        suggestion = '    key = headers["First Name"]'
+
+        result = _verify([_item(file="pkg/h.py", line=1, suggestion=suggestion)], diff=KEY_WHITESPACE_DIFF)
+
+        assert len(result.kept) == 1

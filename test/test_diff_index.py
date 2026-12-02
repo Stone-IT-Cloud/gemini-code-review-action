@@ -253,3 +253,14 @@ class TestNormalizePath:
         assert normalize_path("b/pkg/module.py") == "pkg/module.py"
         assert normalize_path("./pkg/module.py") == "pkg/module.py"
         assert normalize_path("pkg/module.py") == "pkg/module.py"
+
+
+class TestRealDirectoryNamedLikeAGitPrefix:
+    """A path under a real top-level `a/` or `b/` directory is not a prefix."""
+
+    DIFF = (
+        "diff --git a/a/mod.py b/a/mod.py\n--- a/a/mod.py\n+++ b/a/mod.py\n" "@@ -1,1 +1,2 @@\n keep = 1\n+added = 2\n"
+    )
+
+    def test_exact_path_under_a_top_level_a_directory_is_found(self):
+        assert build_diff_index(self.DIFF).get("a/mod.py") is not None

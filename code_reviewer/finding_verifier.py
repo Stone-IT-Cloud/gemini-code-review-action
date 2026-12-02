@@ -73,7 +73,10 @@ _RETURN_TYPE_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _ANY_TOKEN_RE = re.compile(r"\bany\b", re.IGNORECASE)
-_TYPE_ANNOTATION_RE = re.compile(r":\s*[A-Za-z_\[][\w.<>\[\]|, ]*(?=[,)=;{}\n]|$)|\)\s*->")
+_NEGATED_ADVICE_RE = re.compile(
+    r"\b(?:do not|don't|never|avoid|stop|remove|replace|instead of)\b",
+    re.IGNORECASE,
+)
 _ARROW_RETURN_RE = re.compile(r"\)[ \t]*->")
 _TYPED_SIGNATURE_RE = re.compile(r"\)[ \t]*:[ \t]*[A-Za-z_][\w<>\[\]|,. ]*[ \t]*\{")
 _DECLARATION_RE = re.compile(
@@ -175,20 +178,23 @@ def _assess(item: dict, diff_index: DiffIndex, repo_root: str | None) -> tuple[d
 
 
 def _resolve_anchor(item: dict, file_diff: FileDiff) -> int | None:
-    """Anchor on the quoted evidence line, else on the reported RIGHT-side line.
+    """Anchor on the quoted evidence line nearest the reported line (S2).
 
-    The evidence is the subject of the finding, so it wins over a reported line
-    that merely happens to exist in the diff (S2).
+    The evidence is the subject of the finding, so it decides the anchor, but a
+    line quoted twice must not move a finding that already sits on the right
+    occurrence: the nearest match to the reported line wins.
     """
-    probe = _evidence_probe(item.get("evidence"))
-    if probe:
-        located = file_diff.find_line(probe)
-        if located is not None:
-            return located
     reported = item.get("line")
-    if isinstance(reported, int) and reported in file_diff.right_lines():
-        return reported
-    return None
+    valid_reported = reported if isinstance(reported, int) and reported in file_diff.right_lines() else None
+    probe = _evidence_probe(item.get("evidence"))
+    if not probe:
+        return valid_reported
+    occurrences = file_diff.find_lines(probe)
+    if not occurrences:
+        return valid_reported
+    if valid_reported is None:
+        return occurrences[0]
+    return min(occurrences, key=lambda number: (abs(number - valid_reported), number))
 
 
 def _evidence_probe(evidence: object) -> str:
@@ -304,7 +310,9 @@ def _asks_for_code_already_present(comment: str, region: str) -> bool:
     A replacement claim quotes the type to replace as well as the new one, so a
     single already-present token must not satisfy the demand (S4a).
     """
-    if not _ADD_INTENT_RE.search(comment):
+    if not _ADD_INTENT_RE.search(comment) or _NEGATED_ADVICE_RE.search(comment):
+        # "Do not use `MD5`" asks for a removal: the token being present is the
+        # reason to report it, not a reason to drop the finding.
         return False
     normalized_region = _normalize_ws(region)
     tokens = [token for token in _quoted_tokens(comment) if _is_type_token(token)]
@@ -318,16 +326,29 @@ def _has_return_annotation(region: str) -> bool:
 
 def _asserts_contradicted_absence(comment: str, region: str) -> bool:
     """True when the comment claims an absence the region's code contradicts."""
-    if _ANY_CLAIM_RE.search(comment) and _has_type_annotations(region) and not _ANY_TOKEN_RE.search(region):
+    if _ANY_CLAIM_RE.search(comment) and _parameters_are_annotated(region) and not _ANY_TOKEN_RE.search(region):
         # Only typed code can contradict an implicit-`any` claim: untyped code
         # really is untyped, and the absence of the literal token proves nothing.
         return True
     return bool(_RETURN_TYPE_CLAIM_RE.search(comment) and _has_return_annotation(region))
 
 
-def _has_type_annotations(region: str) -> bool:
-    """Whether the region declares any type annotation (`: Type`) or arrow return."""
-    return bool(_TYPE_ANNOTATION_RE.search(region))
+def _parameters_are_annotated(region: str) -> bool:
+    """Whether every parameter of the first signature carries a type.
+
+    In ``parse(value, limit: number)`` the ``value`` parameter is still
+    implicitly ``any``, so an implicit-any claim cannot be refuted there.
+    """
+    signature = re.search(r"\(([^()]*)\)", region)
+    if signature is None:
+        return False
+    for raw in signature.group(1).split(","):
+        parameter = raw.strip()
+        if not parameter or parameter in ("self", "cls") or parameter.startswith(("*", "...")):
+            continue
+        if ":" not in parameter and "?" not in parameter:
+            return False
+    return True
 
 
 def _is_uncited_convention(comment: str) -> bool:
@@ -336,8 +357,12 @@ def _is_uncited_convention(comment: str) -> bool:
 
 
 def _is_no_op_suggestion(suggestion: object, file_diff: FileDiff, anchor: int) -> bool:
-    """True when the suggested patch is identical to the anchored line."""
+    """True when the suggested patch is identical to the anchored line.
+
+    Only surrounding whitespace is ignored: collapsing whitespace inside a
+    string literal changes behaviour, so such a patch is a real fix.
+    """
     if not isinstance(suggestion, str) or not suggestion.strip():
         return False
     current = file_diff.right_line(anchor) or ""
-    return _normalize_ws(suggestion) == _normalize_ws(current)
+    return suggestion.strip() == current.strip()

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from loguru import logger
 
 from code_reviewer.review_parser import (
+    _unwrap_review_dict,
     parse_review_response,
     recover_json_objects,
     strip_markdown_fences,
@@ -129,24 +130,31 @@ def _is_unparseable_json(text: str | None) -> bool:
     return cleaned.startswith(("[", "{")) and not _is_json_payload(text)
 
 
-def _carries_verdict(text: str | None) -> bool:
-    """Whether *text* is a JSON review verdict rather than prose or an empty object.
+def _has_any_item(items: list) -> bool:
+    """True for an explicit "no findings" answer or at least one object item."""
+    return not items or any(isinstance(item, dict) and item for item in items)
 
-    A prose answer and an empty object carry no verdict, so a run whose every
-    chunk looks like that produced nothing readable (S7). An empty array is a
-    readable "nothing found" verdict and stays readable.
+
+def _carries_verdict(text: str | None) -> bool:
+    """Whether the payload answers with review items, possibly none (S7).
+
+    JSON syntax alone is not a verdict: an error object or an array holding only
+    invalid items supplies neither a finding nor a clean bill of health, while
+    an empty array is an explicit "nothing found".
     """
     cleaned = strip_markdown_fences(text or "").strip()
-    if not cleaned.startswith(("[", "{")) or not _is_json_payload(text):
-        return False
     try:
-        payload = json.loads(cleaned)
+        parsed = json.loads(cleaned)
     except json.JSONDecodeError:
-        # Recoverable objects were already found by _is_json_payload.
-        return True
-    if isinstance(payload, dict):
-        return bool(payload)
-    return isinstance(payload, list)
+        return bool(recover_json_objects(cleaned))
+    if isinstance(parsed, list):
+        return _has_any_item(parsed)
+    if isinstance(parsed, dict):
+        unwrapped = _unwrap_review_dict(parsed)
+        if unwrapped != [parsed]:
+            return _has_any_item(unwrapped)
+        return bool(parse_review_response(cleaned))
+    return False
 
 
 @dataclass(frozen=True)

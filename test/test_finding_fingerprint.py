@@ -125,3 +125,12 @@ class TestPostedFingerprints:
             found = get_posted_finding_fingerprints("token", "owner/repo", 7)
 
         assert found == set()
+
+
+class TestCodeSpanWhitespaceIsSignificant:
+    """Underscores inside a code span are part of the claim."""
+
+    def test_underscore_in_a_code_span_changes_the_fingerprint(self):
+        assert finding_fingerprint("pkg/a.py", "Reset `retry_count` now") != finding_fingerprint(
+            "pkg/a.py", "Reset `retrycount` now"
+        )

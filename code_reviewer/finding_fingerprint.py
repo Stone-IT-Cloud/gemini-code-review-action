@@ -30,7 +30,9 @@ MARKER_RE = re.compile(re.escape(MARKER_OPEN) + r"([0-9a-f]{40})" + re.escape(MA
 
 _SUGGESTION_FENCE_PREFIX = "```suggestion"
 _SEVERITY_PREFIX_RE = re.compile(r"^\s*\*\*\[[A-Z]+\]\*\*\s*")
-_MARKDOWN_NOISE_RE = re.compile(r"[*`_]")
+# Only markdown delimiters are noise: "_" is part of identifiers
+# (retry_count vs retrycount are different claims).
+_MARKDOWN_NOISE_RE = re.compile(r"[*`]")
 
 
 def _normalize_comment(comment: str) -> str:

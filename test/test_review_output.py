@@ -371,3 +371,16 @@ class TestSelectedItemsMultiChunk:
 
         assert PROSE not in body
         assert "<details>" not in body
+
+
+class TestJsonShapedNonVerdicts:
+    """JSON syntax alone is not a readable verdict."""
+
+    def test_error_object_is_not_a_verdict(self):
+        assert summarize_parse_outcome(['{"error": "quota exceeded, try later"}']).failed
+
+    def test_array_of_invalid_items_is_not_a_verdict(self):
+        assert summarize_parse_outcome(["[{}]"]).failed
+
+    def test_empty_array_is_an_explicit_clean_verdict(self):
+        assert not summarize_parse_outcome(["[]"]).failed

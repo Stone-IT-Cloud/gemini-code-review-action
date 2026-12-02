@@ -35,6 +35,8 @@ If the diff exceeds the model's context window, the Action splits it into chunks
   - `TRIVIAL`: Include all comments (style issues, formatting, minor refactoring, etc.)
   - `IMPORTANT`: Include important and critical issues (logic errors, bugs, performance issues)
   - `CRITICAL`: Only include critical issues (security vulnerabilities, crashes, data loss risks)
+- `min_confidence` (optional): Suppress findings whose reported `confidence` is below this value, between `0` and `1` (defaults to `0.5`). `0` disables the gate; findings with no confidence field are always kept.
+- `fail_on_unparseable` (optional): Fail the check when the model produced no readable verdict (defaults to `true`). Set to `false` to only report `Review unavailable` and conclude success.
 
 ### Environment Variables for Quota Management
 
@@ -208,6 +210,9 @@ Or via the generic `openai` provider (any OpenAI-compatible API):
 - Reads existing PR comments and reviews using PyGithub and injects them into the AI context so prior feedback is respected.
 - Configurable prompt, model, and chunk size.
 - **Severity-based filtering** to reduce noise from trivial suggestions (see [Severity Filtering](#severity-filtering)).
+- **Verified findings** instead of guesses: every item must quote the offending source line in `evidence`, and a finding is posted only when its file is in the diff, its anchor is a changed line, and the quoted line really occurs in the file (see [Review precision](#review-precision)).
+- **No re-emission across pushes**: each posted comment carries a hidden fingerprint, so a finding already posted on the pull request (even on an earlier commit) is skipped instead of repeated.
+- **Loud on unreadable output**: when no chunk yields a readable verdict the check fails instead of reporting success.
 - **Silent when clean**: if the review finds nothing to correct, no comment is posted and `review_result` is empty. The model is explicitly forbidden from emitting praise or summary items.
 - **Always formatted**: review findings are rendered as readable items. If the model returns malformed or truncated JSON, the intact items are recovered; if nothing can be recovered, the comment says so instead of dumping the raw payload.
 - **Cross-PR review memory**: Remembers past review decisions using Engram's native chunk format (``.engram/chunks/*.jsonl.gz``). The ``.engram/`` directory is cached via GitHub Actions cache, so the action won't repeat suggestions that were already rejected in previous PRs. The same cache can be imported locally with ``engram sync --import`` from the cloned repo.
@@ -282,6 +287,31 @@ python -m code_reviewer.main --diff-file=/tmp/my-changes.diff
 - `review_level: CRITICAL` → Posts only CRITICAL security/stability issues
 
 Comments that don't meet the threshold are logged but not posted to the PR.
+
+## Review precision
+
+The review is verified before anything is posted, so a confident-looking comment cannot invent code that is not there.
+
+- **State the reviewed commit.** The review header names the commit the run covers, for example `📋 Review: +12 / -3 lines, 2 files @ a1b2c3d`.
+- **Anchors must exist in the diff.** An inline comment is posted only when its file is part of the reviewed diff and its line is a new (RIGHT-side) line. A line that cannot be located is relocated to the line of its `evidence`, or dropped and counted.
+- **Evidence is verified.** The model must copy the offending source line verbatim into `evidence`. A finding whose quoted line does not occur in the file, whose claim the code already satisfies, that contradicts the code, that asserts an uncited project convention, or whose `suggestion` equals the anchored line is dropped and counted in the review summary.
+- **No repeated findings.** Posted comments carry a hidden `<!-- gemini-review-fp:… -->` marker; a finding whose fingerprint is already on the pull request or earlier in the same run is suppressed.
+- **Confidence gate.** Items may carry a `confidence` of `high` (`0.9`), `medium` (`0.6`), `low` (`0.3`) or a number `0..1`. Findings below `min_confidence` are suppressed; findings without a confidence field are kept, so the gate stays inert for models that ignore it.
+- **Unparseable output fails the check.** Nothing readable means `⚠️ Review unavailable — the model response could not be parsed` and a non-zero exit. A partially readable run keeps the findings it recovered, states how many chunks were unreadable, and does not fail.
+
+| Input | Default | Effect |
+|-------|---------|--------|
+| `min_confidence` | `0.5` | Suppress findings whose confidence is below the threshold; `0` disables the gate. |
+| `fail_on_unparseable` | `true` | Exit non-zero when no chunk yields a readable verdict. |
+
+```yaml
+- uses: Stone-IT-Cloud/gemini-code-review-action@v1
+  with:
+    min_confidence: "0.6"
+    fail_on_unparseable: "true"
+```
+
+When running locally, the same controls are the CLI flags `--min-confidence` and `--fail-on-unparseable` / `--no-fail-on-unparseable`.
 
 ## Example usage
 The workflow below writes the PR diff to a file and passes its path to the Action. The Action will also fetch PR comments automatically via the provided `github_token` and include them in the review context.
@@ -513,6 +543,9 @@ The source code follows the **Single Responsibility Principle (SRP)**, with each
 code_reviewer/
 ├── main.py              # CLI entry point and orchestration
 ├── config.py            # Configuration and environment validation
+├── diff_index.py        # RIGHT-side line map of the reviewed diff
+├── finding_fingerprint.py  # Fingerprints that stop re-posting a finding
+├── finding_verifier.py  # Drops findings the code contradicts
 ├── gemini_client.py     # Backward-compat shim for Gemini
 ├── github_client.py     # GitHub API interactions (comments, PR data)
 ├── prompts.py           # Prompt templates for the AI model

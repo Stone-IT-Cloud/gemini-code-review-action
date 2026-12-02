@@ -107,6 +107,7 @@ cannot suppress a re-posted finding.
 | `1d2396d` | cross-push de-duplication (T4) | 276 |
 | `6b825e9` | reviewed SHA + confidence gate + unparseable gate (T2, T5, T6) | ~620 |
 | `038d938` | prompt contract + action inputs + README (T7) | ~90 |
+| `ba708bf` | gaps found by independent verification (T8) | 331 |
 
 Slices 1-2 and slice 4 exceed the ~400-line review budget by design: the
 verifier and its 26 tests are one unit (module without tests is not reviewable),
@@ -133,3 +134,23 @@ caused by this branch: the test's hunk-less diff made every finding
 `unlocatable_anchor`. Resolved in `finding_verifier._assess` — a file the diff
 gives no line information about is kept as reported (nothing can prove it
 wrong), pinned by `TestFileWithoutHunks`.
+
+**L8** (independent verification — unavailable as a runner, useful as a reader)
+The `gentle-ai-verify` subagent could not execute anything: both permitted
+scratch preparations exited 1 with "scratch must be an empty real directory
+under system temp, outside source", so its spec verdicts are **static only**
+and no test or probe was run by it. Its static reading was still substantive
+and found eight real defects, all fixed in `ba708bf` with a RED test each
+(evidence-precedence anchor, replacement-claim drop, digit-as-citation,
+missing root-doc citation, untyped-code implicit-`any`, prose echoed as a clean
+review, `{}` counted as a verdict, de-dupe-before-confidence ordering, raw-chunk
+re-parsing in the formatter, cwd as source root). One deviation is deliberate:
+`[]` stays a readable zero-findings verdict, because failing a genuinely clean
+review would be worse than the escape hatch this branch already removed from
+the prompt.
+
+Final state after the fix slice: **478 passed, 3 failed, 8 errors** — the same
+pre-existing set as before the branch (369 passed), i.e. +109 tests and no
+regression. `black --check` clean for every touched file (one pre-existing
+unformatted file left alone), `mypy` "no issues found in 41 source files",
+`xenon --max-absolute B` exit 0, and pre-commit green on all seven commits.

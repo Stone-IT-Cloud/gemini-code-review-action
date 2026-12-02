@@ -13,6 +13,7 @@
 
 import json
 import re
+from dataclasses import dataclass
 
 from loguru import logger
 
@@ -30,6 +31,17 @@ UNPARSED_SUMMARY = "⚠️ Review unavailable — the model response could not b
 UNPARSED_NOTICE = (
     "No review items could be extracted from the model output. " "The raw payload is available in the action logs."
 )
+
+# Reviewer-facing labels for the verifier's drop reasons.
+DROP_REASON_LABELS = {
+    "file_not_in_diff": "file not in the diff",
+    "unlocatable_anchor": "anchor not found in the changed lines",
+    "evidence_mismatch": "quoted code not found in the file",
+    "already_satisfied": "claim already satisfied by the code",
+    "contradicted_claim": "claim contradicted by the code",
+    "uncited_convention": "convention claim without a citation",
+    "no_op_suggestion": "suggestion does not change the code",
+}
 
 
 def filter_by_severity(items: list[dict], min_severity: str) -> list[dict]:
@@ -117,6 +129,31 @@ def _is_unparseable_json(text: str | None) -> bool:
     return cleaned.startswith(("[", "{")) and not _is_json_payload(text)
 
 
+@dataclass(frozen=True)
+class ParseOutcome:
+    """How many model chunks produced a readable verdict."""
+
+    total: int
+    readable: int
+    unreadable: int
+
+    @property
+    def failed(self) -> bool:
+        """True when not a single chunk produced a readable verdict."""
+        return self.total > 0 and self.readable == 0
+
+    def notice(self) -> str:
+        """Reviewer-facing statement of how much of the run was unreadable."""
+        return f"⚠️ {self.unreadable} of {self.total} review chunk(s) could not be parsed; the review is incomplete."
+
+
+def summarize_parse_outcome(chunked_reviews: list[str]) -> ParseOutcome:
+    """Count how many chunks carried a readable JSON verdict."""
+    total = len(chunked_reviews)
+    unreadable = sum(1 for text in chunked_reviews if not _is_json_payload(text))
+    return ParseOutcome(total=total, readable=total - unreadable, unreadable=unreadable)
+
+
 # ---------------------------------------------------------------------------
 # Structured review summary
 # ---------------------------------------------------------------------------
@@ -152,41 +189,80 @@ def _count_by_severity(all_items: list[dict]) -> tuple[dict[str, int], dict[str,
     return counts, short_descriptions
 
 
-def _diff_stats_line(diff_stats: dict[str, int]) -> str:
-    """Render the diff-stats header line."""
+def _diff_stats_line(diff_stats: dict[str, int], commit_hash: str | None = None) -> str:
+    """Render the diff-stats header line, stating the reviewed commit."""
     additions = diff_stats.get("additions", 0)
     deletions = diff_stats.get("deletions", 0)
     files = diff_stats.get("files", 0)
-    return f"📋 Review: +{additions} / -{deletions} lines, {files} files"
+    line = f"📋 Review: +{additions} / -{deletions} lines, {files} files"
+    if commit_hash:
+        line += f" @ {short_commit(commit_hash)}"
+    return line
+
+
+def short_commit(commit_hash: str) -> str:
+    """Seven-character commit shown to reviewers."""
+    return (commit_hash or "").strip()[:7]
+
+
+def _evidence_notice_lines(dropped: dict[str, int] | None, repeated: int) -> list[str]:
+    """State what verification and de-duplication removed, and why."""
+    lines: list[str] = []
+    if dropped:
+        total = sum(dropped.values())
+        details = ", ".join(
+            f"{count} {DROP_REASON_LABELS.get(reason, reason)}" for reason, count in sorted(dropped.items())
+        )
+        lines.append(f"🔍 {total} finding(s) dropped by verification — {details}")
+    if repeated:
+        lines.append(f"🔁 {repeated} finding(s) already posted on this pull request")
+    return lines
 
 
 def build_review_summary(
     all_items: list[dict],
     diff_stats: dict[str, int] | None = None,
+    commit_hash: str | None = None,
+    dropped: dict[str, int] | None = None,
+    repeated: int = 0,
 ) -> str:
     """Build a structured summary header for the review.
 
     Args:
         all_items: List of review items with ``severity`` and ``comment`` keys.
         diff_stats: Optional dict with ``additions``, ``deletions``, ``files``.
+        commit_hash: Commit the run covers; stated in the header when present.
+        dropped: Counts of findings verification refused, keyed by reason.
+        repeated: Findings already posted on this pull request.
 
     Returns:
         A markdown summary string, empty if there's no data.
     """
-    if not all_items:
-        if diff_stats:
-            return f"{_diff_stats_line(diff_stats)}\n✅ No issues found."
-        return "✅ No issues found."
+    lines = [_diff_stats_line(diff_stats, commit_hash) if diff_stats else _review_header(commit_hash)]
+    if all_items:
+        lines.extend(_severity_lines(all_items))
+    else:
+        lines.append("✅ No issues found.")
+    lines.extend(_evidence_notice_lines(dropped, repeated))
+    return "\n".join(lines)
 
+
+def _review_header(commit_hash: str | None) -> str:
+    """Header used when the diff stats are unavailable."""
+    return f"📋 Review @ {short_commit(commit_hash)}" if commit_hash else "📋 Review"
+
+
+def _severity_lines(all_items: list[dict]) -> list[str]:
+    """One line per severity present, with up to two short descriptions."""
     counts, short_descriptions = _count_by_severity(all_items)
-    lines = [_diff_stats_line(diff_stats) if diff_stats else "📋 Review"]
+    lines: list[str] = []
     for sev in ("critical", "important", "trivial"):
         if sev in counts:
             icon = SEVERITY_ICONS.get(sev, "•")
             descs = short_descriptions.get(sev, [])
             desc_str = f" — {', '.join(descs)}" if descs else ""
             lines.append(f"{icon} {counts[sev]} {sev.upper()}{desc_str}")
-    return "\n".join(lines)
+    return lines
 
 
 def _structured_body(
@@ -237,6 +313,9 @@ def format_review_comment(
     chunked_reviews: list[str],
     min_severity: str = "trivial",
     diff: str | None = None,
+    commit_hash: str | None = None,
+    dropped: dict[str, int] | None = None,
+    repeated: int = 0,
 ) -> str:
     """Format reviews, parsing structured JSON when possible.
 
@@ -246,6 +325,9 @@ def format_review_comment(
         min_severity: Minimum severity threshold.
         diff: Optional full diff string. When provided, a structured summary
               header is prepended.
+        commit_hash: Commit the run covers, stated in the summary header.
+        dropped: Counts of findings verification refused, keyed by reason.
+        repeated: Findings already posted on this pull request.
 
     Returns:
         Formatted review comment string. Raw JSON is never echoed back.
@@ -257,7 +339,13 @@ def format_review_comment(
 
     body = _wrap_body(structured_body, summarized_review, chunked_reviews)
     if diff is not None:
-        summary = build_review_summary(all_items=all_items, diff_stats=_parse_diff_stats(diff))
+        summary = build_review_summary(
+            all_items=all_items,
+            diff_stats=_parse_diff_stats(diff),
+            commit_hash=commit_hash,
+            dropped=dropped,
+            repeated=repeated,
+        )
         if summary:
             body = f"{summary}\n\n---\n\n{body}" if body.strip() else summary
 
@@ -282,3 +370,33 @@ def _wrap_body(
         # Never echo the model's raw JSON back to the pull request.
         return ""
     return summarized_review
+
+
+def filter_by_min_confidence(items: list[dict], min_confidence: float) -> list[dict]:
+    """Drop findings whose explicit confidence is below the threshold.
+
+    Findings without a confidence value are kept: the gate only suppresses
+    claims the model itself marked as uncertain (S8).
+
+    Args:
+        items: Review items, optionally carrying a ``confidence`` float.
+        min_confidence: Threshold in 0..1; 0 disables the gate.
+
+    Returns:
+        The items at or above the threshold.
+    """
+    threshold = max(0.0, min(1.0, min_confidence))
+    if threshold <= 0.0:
+        return list(items)
+
+    kept: list[dict] = []
+    for item in items:
+        value = item.get("confidence")
+        if isinstance(value, int | float) and not isinstance(value, bool) and value < threshold:
+            logger.info(
+                f"Suppressing {item.get('severity', 'important')} finding on {item.get('file')} "
+                f"with confidence {value} < {threshold}"
+            )
+            continue
+        kept.append(item)
+    return kept

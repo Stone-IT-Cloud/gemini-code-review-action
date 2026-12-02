@@ -395,3 +395,119 @@ class TestReviewSystemPrompt:
         assert "exact replacement code" in REVIEW_SYSTEM_PROMPT
         assert "Never put natural language" in REVIEW_SYSTEM_PROMPT
         assert "Never use unified diff format" in REVIEW_SYSTEM_PROMPT
+
+
+class TestReviewSystemPromptContract:
+    """S9: the prompt states the contract the verifier and the gate enforce."""
+
+    def test_schema_documents_evidence_and_confidence(self):
+        assert '"evidence"' in REVIEW_SYSTEM_PROMPT
+        assert '"confidence"' in REVIEW_SYSTEM_PROMPT
+
+    def test_requires_verbatim_evidence_and_drops_unquotable_findings(self):
+        prompt = REVIEW_SYSTEM_PROMPT.lower()
+
+        assert "verbatim" in prompt
+        assert "cannot quote" in prompt
+        assert "do not report" in prompt
+
+    def test_forbids_uncited_convention_claims(self):
+        prompt = REVIEW_SYSTEM_PROMPT.lower()
+
+        assert "convention" in prompt
+        assert "file path" in prompt
+        assert "measured count" in prompt
+
+    def test_default_value_does_not_fix_a_present_but_invalid_value(self):
+        prompt = REVIEW_SYSTEM_PROMPT.lower()
+
+        assert "??" in REVIEW_SYSTEM_PROMPT
+        assert "||" in REVIEW_SYSTEM_PROMPT
+        assert "?." in REVIEW_SYSTEM_PROMPT
+        assert "present but invalid" in prompt
+        assert "validation" in prompt
+
+    def test_keeps_every_existing_promise(self):
+        prompt = REVIEW_SYSTEM_PROMPT
+
+        assert "Do not include any markdown" in prompt
+        assert "Never praise the change" in prompt
+        assert "no defects were found" in prompt
+        assert "Do not speculate" in prompt
+        assert "exact replacement code" in prompt
+        assert "[]" not in prompt
+
+
+class TestEvidenceField:
+    """S3: every finding may quote the code it is about."""
+
+    def test_evidence_is_kept_and_stripped(self):
+        item = _validate_review_item(
+            {
+                "file": "pkg/a.py",
+                "line": 4,
+                "severity": "critical",
+                "comment": "Uses any",
+                "evidence": "  const value = rows as any  ",
+            }
+        )
+
+        assert item["evidence"] == "const value = rows as any"
+
+    def test_evidence_is_dropped_when_blank_or_not_a_string(self):
+        blank = _validate_review_item(
+            {"file": "pkg/a.py", "line": 4, "severity": "critical", "comment": "c", "evidence": "   "}
+        )
+        numeric = _validate_review_item(
+            {"file": "pkg/a.py", "line": 4, "severity": "critical", "comment": "c", "evidence": 12}
+        )
+
+        assert "evidence" not in blank
+        assert "evidence" not in numeric
+
+
+class TestConfidenceField:
+    """S8: an optional confidence feeds the suppression threshold."""
+
+    def test_accepts_numeric_confidence(self):
+        item = _validate_review_item(
+            {"file": "pkg/a.py", "line": 4, "severity": "important", "comment": "c", "confidence": 0.8}
+        )
+
+        assert item["confidence"] == 0.8
+
+    def test_accepts_numeric_string_confidence(self):
+        item = _validate_review_item(
+            {"file": "pkg/a.py", "line": 4, "severity": "important", "comment": "c", "confidence": "0.65"}
+        )
+
+        assert item["confidence"] == 0.65
+
+    def test_maps_named_levels(self):
+        levels = {
+            name: _validate_review_item(
+                {"file": "pkg/a.py", "line": 4, "severity": "important", "comment": "c", "confidence": name}
+            )["confidence"]
+            for name in ("high", "medium", "low")
+        }
+
+        assert levels == {"high": 0.9, "medium": 0.6, "low": 0.3}
+
+    def test_clamps_out_of_range_values(self):
+        over = _validate_review_item(
+            {"file": "pkg/a.py", "line": 4, "severity": "important", "comment": "c", "confidence": 1.7}
+        )
+        under = _validate_review_item(
+            {"file": "pkg/a.py", "line": 4, "severity": "important", "comment": "c", "confidence": -0.4}
+        )
+
+        assert over["confidence"] == 1.0
+        assert under["confidence"] == 0.0
+
+    def test_unusable_confidence_is_omitted(self):
+        for raw in ("very sure", True, None, ["0.5"]):
+            item = _validate_review_item(
+                {"file": "pkg/a.py", "line": 4, "severity": "important", "comment": "c", "confidence": raw}
+            )
+
+            assert "confidence" not in item, raw

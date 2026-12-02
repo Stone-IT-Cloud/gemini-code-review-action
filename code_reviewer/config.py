@@ -31,6 +31,7 @@ class AiReviewConfig(TypedDict):
     max_output_tokens: NotRequired[int]
     review_memory_context: NotRequired[str]
     supplemental_context: NotRequired[str]
+    commit_hash: NotRequired[str]
 
 
 # ── Provider-specific API key env vars ──────────────────────────────────────

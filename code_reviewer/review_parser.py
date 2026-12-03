@@ -19,6 +19,9 @@ from loguru import logger
 
 VALID_SEVERITIES = frozenset({"critical", "important", "trivial"})
 
+# Named confidence levels the model may emit instead of a number (S8).
+CONFIDENCE_LEVELS = {"high": 0.9, "medium": 0.6, "low": 0.3}
+
 REVIEW_SYSTEM_PROMPT = (
     "You are an expert code reviewer. Your task is to analyze the provided "
     "code changes.\n"
@@ -65,6 +68,8 @@ REVIEW_SYSTEM_PROMPT = (
     '    "file": "filename.py",\n'
     '    "line": <line_number_as_integer>,\n'
     '    "severity": "TRIVIAL | IMPORTANT | CRITICAL",\n'
+    '    "evidence": "the offending source line, copied verbatim",\n'
+    '    "confidence": "high | medium | low",\n'
     '    "comment": "Your review comment here",\n'
     '    "suggestion": "optional fixed code snippet"\n'
     "  }\n"
@@ -79,6 +84,19 @@ REVIEW_SYSTEM_PROMPT = (
     "in the changed code.\n"
     "Do not speculate. Only report a defect when you can state what breaks and "
     "under which input; if you cannot, omit the item entirely.\n"
+    "Set 'evidence' to the offending source line copied verbatim from the "
+    "changed file, character for character and without line numbers. Verify "
+    "each claim against the file first: does the anchored line contain the "
+    "subject, is the type declared, is the token really absent. If you cannot "
+    "quote that line, the finding cannot be verified: do not report it.\n"
+    "Set 'confidence' to high, medium or low according to how certain you are; "
+    "never label a guess as CRITICAL.\n"
+    "Never assert a project convention or standard (project standards, the "
+    "existing pattern, codebase style) unless the same comment cites the file "
+    "path and a measured count, for example 'the other 11 of 12 handlers do X'.\n"
+    "A default value (??, || or ?.) does not fix a value that is present but "
+    "invalid: when the value exists and is wrong, require validation of that "
+    "value instead of a fallback.\n"
     "If you find no defects, emit exactly one item with an empty file field "
     "and a one-line comment stating that no defects were found. Do not emit any "
     "other item in that case.\n"
@@ -298,6 +316,66 @@ def _normalize_severity(severity_val: object) -> str:
     return normalized
 
 
+def _clamp_confidence(number: float) -> float:
+    """Keep a confidence inside the documented 0..1 range."""
+    return min(1.0, max(0.0, number))
+
+
+def _confidence_from_string(text: str) -> float | None:
+    """Read a named level or a numeric string as a confidence."""
+    named = CONFIDENCE_LEVELS.get(text.strip().lower())
+    if named is not None:
+        return named
+    try:
+        return _clamp_confidence(float(text))
+    except ValueError:
+        return None
+
+
+def _normalize_confidence(value: object) -> float | None:
+    """Coerce a confidence value to a 0..1 float, or None when unusable.
+
+    Accepts the named levels (high/medium/low), a number, or a numeric string.
+    Booleans and any other shape are ignored so the item stays unsuppressed.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        return _confidence_from_string(value)
+    if isinstance(value, int | float):
+        return _clamp_confidence(float(value))
+    return None
+
+
+def _normalize_evidence(value: object) -> str | None:
+    """Coerce the quoted source line(s) to a non-empty string, or None."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _required_text(value: object) -> str | None:
+    """A non-empty stripped string, or None when the value is unusable."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
+def _add_optional_fields(result: dict, item: dict) -> None:
+    """Attach the optional suggestion, evidence and confidence to *result*."""
+    suggestion_val = item.get("suggestion")
+    suggestion = _sanitize_suggestion(suggestion_val) if isinstance(suggestion_val, str) else None
+    optional = (
+        ("suggestion", suggestion),
+        ("evidence", _normalize_evidence(item.get("evidence"))),
+        ("confidence", _normalize_confidence(item.get("confidence"))),
+    )
+    for key, value in optional:
+        if value is not None:
+            result[key] = value
+
+
 def _validate_review_item(item: dict) -> dict | None:
     """Validate and normalize a single review item.
 
@@ -306,32 +384,18 @@ def _validate_review_item(item: dict) -> dict | None:
     if not isinstance(item, dict):
         return None
 
-    file_val = item.get("file")
-    line_val = item.get("line")
-    severity_val = item.get("severity")
-    comment_val = item.get("comment")
-    suggestion_val = item.get("suggestion")
-
-    if not isinstance(file_val, str) or not file_val.strip():
+    file_name = _required_text(item.get("file"))
+    comment = _required_text(item.get("comment"))
+    if file_name is None or comment is None:
         return None
-    if not isinstance(comment_val, str) or not comment_val.strip():
-        return None
-
-    # Validate and sanitize suggestion: must be valid code, not prose or raw diff
-    normalized_suggestion = None
-    if suggestion_val is not None and isinstance(suggestion_val, str):
-        normalized_suggestion = _sanitize_suggestion(suggestion_val)
 
     result: dict = {
-        "file": file_val.strip(),
-        "line": _normalize_line(line_val),
-        "severity": _normalize_severity(severity_val),
-        "comment": comment_val.strip(),
+        "file": file_name,
+        "line": _normalize_line(item.get("line")),
+        "severity": _normalize_severity(item.get("severity")),
+        "comment": comment,
     }
-
-    if normalized_suggestion is not None:
-        result["suggestion"] = normalized_suggestion
-
+    _add_optional_fields(result, item)
     return result
 
 

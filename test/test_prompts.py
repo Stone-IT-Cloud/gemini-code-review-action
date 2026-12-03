@@ -27,3 +27,14 @@ class TestGetReviewPrompt:
         prompt = get_review_prompt(extra_prompt="  ")
         # Should not have a blank extra section but still include system prompt
         assert REVIEW_SYSTEM_PROMPT in prompt
+
+
+class TestReviewPromptEvidenceReminder:
+    """S9: the final instruction before the diff repeats the evidence contract."""
+
+    def test_tail_asks_for_verbatim_evidence_and_confidence(self):
+        tail = get_review_prompt().split(REVIEW_SYSTEM_PROMPT)[-1].lower()
+
+        assert "evidence" in tail
+        assert "verbatim" in tail
+        assert "confidence" in tail

@@ -23,6 +23,8 @@ def get_review_prompt(extra_prompt: str = "") -> str:
         "This is a pull request or part of a pull request if the pull request is very large.\n"
         "Suppose you review this PR as an excellent software engineer and an excellent security engineer.\n"
         "Analyze the differences and provide review comments for any major issues found.\n"
+        "Quote the offending source line verbatim in evidence for every item, and "
+        "set its confidence.\n"
         "In the next messages I will be sending you the difference between the GitHub file codes, okay?"
     )
     return "\n\n".join(parts)

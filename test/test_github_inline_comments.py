@@ -12,6 +12,7 @@
 import json
 from unittest.mock import Mock, patch
 
+from code_reviewer.finding_fingerprint import extract_fingerprints, finding_fingerprint
 from code_reviewer.github_client import create_inline_review_comments
 
 
@@ -63,6 +64,11 @@ class TestCreateInlineReviewComments:
         assert "Use list comprehension" in data["body"]
         assert "```suggestion" in data["body"]
         assert "results = [x * 2 for x in items]" in data["body"]
+        # S6: the posted body carries the hidden fingerprint marker that lets a
+        # later push recognise this claim and skip re-posting it.
+        assert "<!-- gemini-review-fp:" in data["body"]
+        assert extract_fingerprints(data["body"]) == {finding_fingerprint("src/utils.py", "Use list comprehension")}
+        assert data["body"].split("<!-- gemini-review-fp:")[0].startswith("**[IMPORTANT]** Use list comprehension")
 
     @patch("code_reviewer.github_client.requests.post")
     def test_posts_comment_without_suggestion(self, mock_post):

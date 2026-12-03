@@ -23,17 +23,28 @@ from github.GithubException import GithubException
 from loguru import logger
 
 from code_reviewer.config import AiReviewConfig, check_required_env_vars
+from code_reviewer.diff_index import build_diff_index
+from code_reviewer.finding_fingerprint import select_new_findings
+from code_reviewer.finding_verifier import verify_findings
 from code_reviewer.github_client import (
     create_a_comment_to_pull_request,
     create_inline_review_comments,
     get_all_pr_comments_text,
+    get_posted_finding_fingerprints,
     write_github_output,
 )
 from code_reviewer.llm import LLMClient, get_llm_client
 from code_reviewer.llm.review import run_review
 from code_reviewer.model_health import ModelHealthStore
 from code_reviewer.prompts import get_review_prompt
-from code_reviewer.review_formatter import filter_by_severity, format_review_comment
+from code_reviewer.review_formatter import (
+    UNPARSED_SUMMARY,
+    ParseOutcome,
+    filter_by_min_confidence,
+    filter_by_severity,
+    format_review_comment,
+    summarize_parse_outcome,
+)
 from code_reviewer.review_parser import parse_review_response
 
 # ANSI color codes for local review output (module-level to reduce locals in print_local_review)
@@ -483,6 +494,18 @@ def _dispatch_ci_output(
     help="Operation mode: review (default) or learn (post-PR analysis)",
 )
 @click.option(
+    "--min-confidence",
+    type=click.FLOAT,
+    required=False,
+    default=0.5,
+    help="Suppress findings reported below this confidence (0 disables the gate)",
+)
+@click.option(
+    "--fail-on-unparseable/--no-fail-on-unparseable",
+    default=True,
+    help="Fail the run when the model produced no readable verdict",
+)
+@click.option(
     "--local",
     is_flag=True,
     default=False,
@@ -503,6 +526,8 @@ def main(
     review_memory_path: str | None,
     review_memory_enabled: bool,
     mode: str,
+    min_confidence: float,
+    fail_on_unparseable: bool,
     local: bool,
     files: tuple,
 ):
@@ -525,6 +550,7 @@ def main(
     diff = _resolve_diff_source(local, files, diff_file)
 
     context = _collect_ci_context(diff, review_memory_enabled, review_memory_path)
+    commit_hash = _resolve_commit_hash()
 
     # Request a code review
     review_conf: AiReviewConfig = {
@@ -538,22 +564,34 @@ def main(
         "comments_text": context.comments_text,
         "supplemental_context": context.supplemental_context,
         "review_memory_context": context.review_memory_context,
+        "commit_hash": commit_hash,
     }
     health = ModelHealthStore.from_env()
     chunked_reviews, summarized_review = run_review(client, review_conf, health=health)
     logger.debug(f"Summarized review: {summarized_review}")
     logger.debug(f"Chunked reviews: {chunked_reviews}")
 
+    outcome = summarize_parse_outcome(chunked_reviews)
     min_severity = _resolve_min_severity(review_level, diff)
-    all_review_items = _parse_all_items(chunked_reviews)
-    filtered_items = filter_by_severity(all_review_items, min_severity)
+    filtered_items, dropped, repeated = _select_items(
+        chunked_reviews=chunked_reviews,
+        diff=diff,
+        context=context,
+        min_severity=min_severity,
+        min_confidence=min_confidence,
+    )
 
     review_comment = format_review_comment(
         summarized_review=summarized_review,
         chunked_reviews=chunked_reviews,
         min_severity=min_severity,
         diff=diff,
+        commit_hash=commit_hash,
+        dropped=dropped,
+        repeated=repeated,
+        items=filtered_items,
     )
+    review_comment = _append_parse_notice(review_comment, outcome)
 
     # Expose outputs to workflows
     write_github_output("review_result", review_comment)
@@ -561,6 +599,9 @@ def main(
     # Signal to the composite action whether the model-health state changed and
     # is therefore worth saving into the cross-run cache.
     write_github_output("model_health_dirty", "true" if health.dirty else "false")
+
+    if _should_fail_on_parse(outcome, fail_on_unparseable):
+        _fail_on_unparseable(outcome, review_comment, context, commit_hash)
 
     if os.getenv("LOCAL") is not None:
         # Never returns: it prints the review and exits 0, or 1 on critical findings.
@@ -690,6 +731,95 @@ def _parse_all_items(chunked_reviews: list[str]) -> list[dict]:
     for chunk_text in chunked_reviews:
         all_review_items.extend(parse_review_response(chunk_text))
     return all_review_items
+
+
+def _resolve_commit_hash() -> str:
+    """Commit the run covers: the CI hash, or HEAD when running locally."""
+    env_hash = os.getenv("GIT_COMMIT_HASH", "").strip()
+    if env_hash:
+        return env_hash
+    try:
+        result = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.debug(f"Could not resolve the local HEAD commit: {exc}")
+        return ""
+    return result.stdout.strip()
+
+
+def _resolve_repo_root() -> str:
+    """Repository root of the checkout, so source lookups survive a subdirectory cwd."""
+    try:
+        result = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.debug(f"Could not resolve the repository root: {exc}")
+        return os.getcwd()
+    return result.stdout.strip() or os.getcwd()
+
+
+def _posted_fingerprints(context: _CiContext) -> set[str]:
+    """Fingerprints already on the pull request; empty when unavailable."""
+    if os.getenv("LOCAL") is not None or not (context.github_token and context.github_repo):
+        return set()
+    return get_posted_finding_fingerprints(context.github_token, context.github_repo, context.pr_number)
+
+
+def _select_items(
+    chunked_reviews: list[str],
+    diff: str,
+    context: _CiContext,
+    min_severity: str,
+    min_confidence: float,
+) -> tuple[list[dict], dict[str, int], int]:
+    """Parse, verify, gate, filter, then de-duplicate the model's findings.
+
+    De-duplication runs last so an ineligible copy of a claim (below the
+    confidence gate or below the severity threshold) cannot suppress an
+    eligible copy of the same claim (S8).
+
+    Returns:
+        ``(items, dropped_counts, repeated_count)`` for the reviewer-facing summary.
+    """
+    items = _parse_all_items(chunked_reviews)
+    verification = verify_findings(items, build_diff_index(diff), repo_root=_resolve_repo_root())
+    confident = filter_by_min_confidence(verification.kept, min_confidence)
+    eligible = filter_by_severity(confident, min_severity)
+    fresh, repeated = select_new_findings(eligible, _posted_fingerprints(context))
+    if repeated:
+        logger.info(f"Suppressed {len(repeated)} finding(s) already posted on this pull request")
+    return fresh, verification.drop_counts(), len(repeated)
+
+
+def _should_fail_on_parse(outcome: ParseOutcome, fail_on_unparseable: bool) -> bool:
+    """Whether an unreadable model answer must fail the run (S7)."""
+    return bool(fail_on_unparseable and outcome.failed)
+
+
+def _append_parse_notice(comment: str, outcome: ParseOutcome) -> str:
+    """State a partially unreadable run in the posted review."""
+    if not outcome.unreadable or outcome.failed:
+        return comment
+    notice = outcome.notice()
+    return f"{comment}\n\n---\n\n{notice}" if comment.strip() else notice
+
+
+def _fail_on_unparseable(outcome: ParseOutcome, review_comment: str, context: _CiContext, commit_hash: str) -> None:
+    """Report the missing verdict, post the notice when possible, and fail."""
+    logger.error(f"The model produced no readable verdict for {commit_hash or 'this run'}: {outcome.notice()}")
+    if os.getenv("LOCAL") is not None:
+        print(UNPARSED_SUMMARY)
+    elif context.github_token:
+        try:
+            _dispatch_ci_output(
+                filtered_items=[],
+                review_comment=review_comment,
+                github_token=context.github_token,
+                github_repository=context.github_repo,
+                pull_request_number=context.pr_number,
+                git_commit_hash=context.commit_hash,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning(f"Could not post the unparseable-review notice: {exc}")
+    sys.exit(1)
 
 
 def _store_pending_decisions(context: _CiContext, filtered_items: list[dict]) -> None:

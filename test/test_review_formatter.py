@@ -11,7 +11,11 @@
 #  limitations under the License.
 """Tests for structured review summary in review_formatter.py."""
 
-from code_reviewer.review_formatter import _parse_diff_stats, build_review_summary
+from code_reviewer.review_formatter import (
+    _parse_diff_stats,
+    build_review_summary,
+    filter_by_min_confidence,
+)
 
 # ---------------------------------------------------------------------------
 # _parse_diff_stats
@@ -246,3 +250,27 @@ class TestMalformedModelOutput:
 
         assert "could not be parsed" in result
         assert result.strip().startswith("⚠️")
+
+
+class TestFilterByMinConfidence:
+    """S8: uncertain findings are suppressed instead of labelled CRITICAL."""
+
+    def test_low_confidence_finding_is_dropped(self):
+        items = [{"file": "a.py", "line": 1, "severity": "critical", "comment": "x", "confidence": 0.3}]
+
+        assert filter_by_min_confidence(items, 0.5) == []
+
+    def test_high_confidence_finding_is_kept(self):
+        items = [{"file": "a.py", "line": 1, "severity": "critical", "comment": "x", "confidence": 0.9}]
+
+        assert filter_by_min_confidence(items, 0.5) == items
+
+    def test_unlabelled_finding_is_kept(self):
+        items = [{"file": "a.py", "line": 1, "severity": "critical", "comment": "x"}]
+
+        assert filter_by_min_confidence(items, 0.5) == items
+
+    def test_gate_is_off_at_zero(self):
+        items = [{"file": "a.py", "line": 1, "severity": "critical", "comment": "x", "confidence": 0.1}]
+
+        assert filter_by_min_confidence(items, 0.0) == items

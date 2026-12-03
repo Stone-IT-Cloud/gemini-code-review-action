@@ -161,6 +161,7 @@ def run_review(
     temperature = config.get("temperature", 0.1)
     top_p = config.get("top_p", 0.95)
     max_output_tokens = config.get("max_output_tokens", 8192)
+    commit_hash = str(config.get("commit_hash") or "")
 
     review_prompt = get_review_prompt(extra_prompt=extra_prompt)
     ctx = _build_context(config, health)
@@ -172,7 +173,7 @@ def run_review(
         logger.info(f"Diff fits within budget ({len(diff)} <= {char_budget}), sending single request")
         result = ctx.call(
             client,
-            diff,
+            _commit_header(commit_hash) + diff,
             system_instruction=review_prompt,
             temperature=temperature,
             top_p=top_p,
@@ -197,6 +198,7 @@ def run_review(
             total=len(chunked_diff_list),
             chunked_diff=chunked_diff,
             comments_text=comments_text,
+            commit_hash=commit_hash,
             temperature=temperature,
             top_p=top_p,
             max_output_tokens=max_output_tokens,
@@ -235,15 +237,26 @@ def _get_context_limit(client: LLMClient, model: str) -> int:
         return DEFAULT_TOKEN_LIMIT
 
 
+def _commit_header(commit_hash: str) -> str:
+    """State the reviewed commit above the diff sent to the model (S1)."""
+    short = (commit_hash or "").strip()[:7]
+    return f"[Reviewed commit: {short}]\n" if short else ""
+
+
 def _build_prompt_parts(
     chunked_diff: str,
     idx: int,
     total: int,
     comments_text: str,
+    commit_hash: str = "",
 ) -> str:
     """Build the prompt parts for a single chunk review call."""
+    short = (commit_hash or "").strip()[:7]
+    label = (
+        f"[Pull request diff chunk {idx}/{total} @ {short}]" if short else f"[Pull request diff chunk {idx}/{total}]"
+    )
     parts: list[str] = [
-        f"[Pull request diff chunk {idx}/{total}]\n{chunked_diff}",
+        f"{label}\n{chunked_diff}",
     ]
     if comments_text.strip():
         parts.append(
@@ -265,9 +278,10 @@ def _review_chunk(
     temperature: float,
     top_p: float,
     max_output_tokens: int,
+    commit_hash: str = "",
 ) -> str | None:
     """Review a single diff chunk through the retry/fallback policy."""
-    prompt = _build_prompt_parts(chunked_diff, idx, total, comments_text)
+    prompt = _build_prompt_parts(chunked_diff, idx, total, comments_text, commit_hash=commit_hash)
     result = ctx.call(
         client,
         prompt,

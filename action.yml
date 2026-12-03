@@ -106,6 +106,14 @@ inputs:
     description: "Minimum severity level to comment on PR (TRIVIAL, IMPORTANT, CRITICAL)"
     required: false
     default: "IMPORTANT"
+  min_confidence:
+    description: "Suppress findings whose reported confidence is below this value (0..1). Findings without a confidence field are kept."
+    required: false
+    default: "0.5"
+  fail_on_unparseable:
+    description: "Fail the check when the model produced no readable verdict (true/false). Partially readable runs keep their findings and do not fail."
+    required: false
+    default: "true"
   review_memory_path:
     description: "Path to the .engram directory (cached by actions/cache). The action reads Engram chunk files to avoid repeating past rejected suggestions."
     required: false
@@ -198,6 +206,8 @@ runs:
         MODE: ${{ inputs.mode }}
         LOG_LEVEL: ${{ inputs.log_level }}
         REVIEW_LEVEL: ${{ inputs.review_level }}
+        MIN_CONFIDENCE: ${{ inputs.min_confidence }}
+        FAIL_ON_UNPARSEABLE: ${{ inputs.fail_on_unparseable }}
         REVIEW_MEMORY_PATH: ${{ inputs.review_memory_path }}
         ENGRAM_DIR: ${{ inputs.review_memory_path }}
         ENGRAM_ENABLED: ${{ inputs.review_memory_enabled }}
@@ -242,11 +252,19 @@ runs:
           "--log-level=${LOG_LEVEL}" \
           "--mode=${MODE}" \
           "--review-memory-path=${REVIEW_MEMORY_PATH}"
+          "--min-confidence=${MIN_CONFIDENCE}"
         )
 
         # Pass --provider if LLM_PROVIDER is set
         if [[ -n "${LLM_PROVIDER:-}" ]]; then
           ARGS+=( "--provider=${LLM_PROVIDER}" )
+        fi
+
+        # An unreadable model answer must not conclude success (default: fail).
+        if [[ "${FAIL_ON_UNPARSEABLE}" == "true" ]]; then
+          ARGS+=( "--fail-on-unparseable" )
+        else
+          ARGS+=( "--no-fail-on-unparseable" )
         fi
 
         docker run --rm \
@@ -262,6 +280,8 @@ runs:
           -e GITHUB_PULL_REQUEST_NUMBER \
           -e GIT_COMMIT_HASH \
           -e REVIEW_LEVEL \
+          -e MIN_CONFIDENCE \
+          -e FAIL_ON_UNPARSEABLE \
           -e REVIEW_MEMORY_PATH \
           -e MODE \
           -e LOCAL \

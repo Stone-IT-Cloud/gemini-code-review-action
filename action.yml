@@ -95,7 +95,10 @@ inputs:
     required: false
     default: ""
   pull_request_chunk_size:
-    description: "Pull request chunk size"
+    description: >-
+      Maximum characters per request when the diff exceeds the model's context
+      budget. A diff that fits the budget is reviewed in a single request
+      regardless of this value.
     required: false
     default: "500000"
   log_level:

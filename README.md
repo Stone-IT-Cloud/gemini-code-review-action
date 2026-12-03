@@ -29,7 +29,7 @@ If the diff exceeds the model's context window, the Action splits it into chunks
 - `temperature` (optional): Sampling temperature.
 - `top_p` (optional): Nucleus sampling.
 - `pull_request_diff_file` (required): Path to the PR diff file to review.
-- `pull_request_chunk_size` (optional): Diff chunk size to fit model limits.
+- `pull_request_chunk_size` (optional): Maximum characters per request when the diff exceeds the model's context budget. A diff that fits the budget is reviewed in a single request regardless of this value.
 - `log_level` (optional): Logging level (e.g., `INFO`, `DEBUG`).
 - `review_level` (optional): Minimum severity level to post comments (defaults to `IMPORTANT`).
   - `TRIVIAL`: Include all comments (style issues, formatting, minor refactoring, etc.)
@@ -244,8 +244,9 @@ Or via the generic `openai` provider (any OpenAI-compatible API):
   ```
 
 As you might know, a model of Gemini has limitation of the maximum number of input tokens.
-So we have to split the diff of a pull request into multiple chunks, if the size of the diff is over the limitation.
-We can tune the chunk size based on the model we use.
+When the diff exceeds the model's context budget it is split into chunks; a diff that fits is sent as a
+single request and `pull_request_chunk_size` does not apply. When the split happens, the chunk size can
+be tuned to the model in use.
 
 ## Severity Filtering
 
@@ -383,7 +384,8 @@ jobs:
 
 ## How it works
 1. The workflow produces a unified diff file of the PR and provides it to the Action.
-2. The Action loads the diff, splits it into chunks according to `pull_request_chunk_size`.
+2. The Action loads the diff and, when it exceeds the model's context budget, splits it into chunks of at
+   most `pull_request_chunk_size` characters. A diff that fits the budget is sent as a single request.
 3. For each chunk, it makes a single Gemini request containing:
    - The review instruction prompt,
    - The diff chunk,
@@ -394,7 +396,7 @@ jobs:
 Gemini quotas are shared across your project/account. If multiple workflows run in parallel using the same `GEMINI_API_KEY`, they can compete for the same quota.
 
 - Use workflow `concurrency` (example above) to serialize runs per pull request (avoid overlapping runs for the same PR).
-- If you still hit rate limits, reduce `pull_request_chunk_size` and/or avoid running reviews for every PR update (e.g., only when specific labels are added using an `if:` condition such as `if: contains(github.event.pull_request.labels.*.name, 'needs-review')`, or by triggering the workflow manually via `workflow_dispatch`).
+- If you still hit rate limits, avoid running reviews for every PR update (e.g., only when specific labels are added using an `if:` condition such as `if: contains(github.event.pull_request.labels.*.name, 'needs-review')`, or by triggering the workflow manually via `workflow_dispatch`).
 
 ## Permissions and security
 - Uses the default `GITHUB_TOKEN` to read PR metadata and post reviews.

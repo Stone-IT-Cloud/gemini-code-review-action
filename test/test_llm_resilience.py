@@ -301,6 +301,21 @@ class TestRunReviewFallback:
         assert summary == "review"
         assert health.is_blocked("gemini:primary")
 
+    def test_tiny_chunk_size_is_ignored_below_the_model_budget(self, monkeypatch):
+        """`pull_request_chunk_size` bounds the split path, not every request."""
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        client = FakeClient(lambda model: "review")
+        health = ModelHealthStore(path=None, ttl_seconds=3600)
+
+        chunks, _ = run_review(
+            client,
+            self._config(diff="x" * 500, prompt_chunk_size=10),
+            health=health,
+        )
+
+        assert len(client.calls) == 1
+        assert len(chunks) == 1
+
     def test_chunked_run_stays_on_the_model_that_answered(self, monkeypatch):
         monkeypatch.setenv("LLM_MAX_ATTEMPTS", "2")
         monkeypatch.setenv("LLM_INITIAL_BACKOFF_SECONDS", "0")

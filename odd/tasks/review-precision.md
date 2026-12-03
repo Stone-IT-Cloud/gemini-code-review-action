@@ -210,3 +210,24 @@ fresh review needs a new, smaller candidate or the RDD decision of the maintaine
   identical context when there is no usable reported line, code spans kept
   verbatim while prose emphasis is stripped, and `[{"error": ...}]` no longer
   counts as a verdict.
+
+**L11** (review feedback handled, PR #68) Two inline suggestions reached the PR
+from the action's own review bot, both handled under the `specs/post-pr-learning.md`
+protocol and recorded as `review-decision` in Engram:
+
+1. `get_review_comments()` instead of `get_comments()` — **accepted** with the
+   premise corrected (PyGithub delegates one to the other; no issue comments
+   were ever read), `2f6e4ff`.
+2. `_parameters_are_annotated()` skipping rest/varargs — **accepted**, already
+   fixed in `851465b`; the bot's description matched the hunk the diff shows as
+   removed, not the current file.
+
+The first run of the branch on its own PR then **failed** the `review` check:
+the model answered with the clean sentinel the prompt mandates (`"file": ""`)
+and the tightened verdict check rejected it, which would have failed every clean
+pull request. Fixed in `b442a8b` using that payload as the regression test. A
+useful dogfooding signal in both directions: de-duplication suppressed a repeat
+of suggestion 1 on later pushes, while the new gates needed one real run to
+expose the sentinel hole.
+
+Checks at `b442a8b`: `tests` (496), `review`, `security/snyk` all green.

@@ -32,6 +32,9 @@ from code_reviewer.llm.resilience import (
 )
 from code_reviewer.llm.review import run_review
 from code_reviewer.model_health import ModelHealthStore
+from code_reviewer.review_formatter import summarize_parse_outcome
+
+VERDICT = '[{"file": "app.py", "line": 1, "severity": "important", "comment": "x"}]'
 
 
 def gemini_server_error(code: int = 503, status: str = "UNAVAILABLE") -> Exception:
@@ -252,6 +255,37 @@ class TestCallWithFallback:
 
         assert result.text == "review"
 
+    def test_unreadable_answer_retries_the_next_model(self):
+        health = ModelHealthStore(path=None, ttl_seconds=3600)
+        answers = {"primary": "still reasoning", "fallback": "[]"}
+
+        result = call_with_fallback(
+            ["primary", "fallback"],
+            lambda model: answers[model],
+            health=health,
+            policy=RetryPolicy(max_attempts=1, initial_wait=0.0, max_wait=0.0),
+            sleep=no_sleep,
+            validate=lambda text: text.startswith("["),
+        )
+
+        assert result.model == "fallback"
+        assert result.text == "[]"
+
+    def test_all_unreadable_answers_are_kept_as_rejected(self):
+        health = ModelHealthStore(path=None, ttl_seconds=3600)
+
+        result = call_with_fallback(
+            ["primary", "fallback"],
+            lambda model: "only reasoning",
+            health=health,
+            policy=RetryPolicy(max_attempts=1, initial_wait=0.0, max_wait=0.0),
+            sleep=no_sleep,
+            validate=lambda text: text.startswith("["),
+        )
+
+        assert not result.ok
+        assert result.rejected_text == "only reasoning"
+
     def test_daily_quota_failure_fails_fast(self):
         health = ModelHealthStore(path=None, ttl_seconds=3600, clock=lambda: 1000.0)
 
@@ -291,20 +325,47 @@ class TestRunReviewFallback:
         monkeypatch.setenv("LLM_INITIAL_BACKOFF_SECONDS", "0")
         monkeypatch.setenv("LLM_MAX_BACKOFF_SECONDS", "0")
         monkeypatch.setenv("LLM_PROVIDER", "gemini")
-        client = FakeClient(lambda model: gemini_server_error() if model == "primary" else "review")
+        client = FakeClient(lambda model: gemini_server_error() if model == "primary" else VERDICT)
         health = ModelHealthStore(path=None, ttl_seconds=3600)
 
         chunks, summary = run_review(client, self._config(), health=health)
 
         assert client.calls == ["primary", "primary", "fallback"]
-        assert chunks == ["review"]
-        assert summary == "review"
+        assert chunks == [VERDICT]
+        assert summary == VERDICT
         assert health.is_blocked("gemini:primary")
+
+    def test_unreadable_verdict_falls_back_to_the_next_model(self, monkeypatch):
+        monkeypatch.setenv("LLM_MAX_ATTEMPTS", "1")
+        monkeypatch.setenv("LLM_INITIAL_BACKOFF_SECONDS", "0")
+        monkeypatch.setenv("LLM_MAX_BACKOFF_SECONDS", "0")
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        client = FakeClient(lambda model: "only reasoning" if model == "primary" else VERDICT)
+        health = ModelHealthStore(path=None, ttl_seconds=3600)
+
+        chunks, summary = run_review(client, self._config(), health=health)
+
+        assert client.calls == ["primary", "fallback"]
+        assert chunks == [VERDICT]
+        assert summary == VERDICT
+
+    def test_all_prose_answers_remain_unparseable(self, monkeypatch):
+        monkeypatch.setenv("LLM_MAX_ATTEMPTS", "1")
+        monkeypatch.setenv("LLM_INITIAL_BACKOFF_SECONDS", "0")
+        monkeypatch.setenv("LLM_MAX_BACKOFF_SECONDS", "0")
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        client = FakeClient(lambda model: "only reasoning")
+        health = ModelHealthStore(path=None, ttl_seconds=3600)
+
+        chunks, _ = run_review(client, self._config(), health=health)
+
+        assert chunks == ["only reasoning"]
+        assert summarize_parse_outcome(chunks).failed
 
     def test_tiny_chunk_size_is_ignored_below_the_model_budget(self, monkeypatch):
         """`pull_request_chunk_size` bounds the split path, not every request."""
         monkeypatch.setenv("LLM_PROVIDER", "gemini")
-        client = FakeClient(lambda model: "review")
+        client = FakeClient(lambda model: VERDICT)
         health = ModelHealthStore(path=None, ttl_seconds=3600)
 
         chunks, _ = run_review(
@@ -323,7 +384,7 @@ class TestRunReviewFallback:
         monkeypatch.setenv("LLM_PROVIDER", "gemini")
         # A tiny context limit forces the chunked path instead of the single call.
         client = FakeClient(
-            lambda model: gemini_server_error() if model == "primary" else "review",
+            lambda model: gemini_server_error() if model == "primary" else VERDICT,
             context_limit=10,
         )
         health = ModelHealthStore(path=None, ttl_seconds=3600)

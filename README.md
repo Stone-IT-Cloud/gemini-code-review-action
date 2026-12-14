@@ -23,7 +23,7 @@ If the diff exceeds the model's context window, the Action splits it into chunks
 - `github_pull_request_number` (required): PR number (defaults to `${{ github.event.pull_request.number }}`).
 - `git_commit_hash` (required): PR head SHA (defaults to `${{ github.event.pull_request.head.sha }}`).
 - `model` (required): AI model name (e.g., `gemini-2.5-flash`, `openai/gpt-4o`, `anthropic/claude-sonnet-4`, `deepseek/deepseek-chat`).
-- `fallback_models` (optional): Comma-separated models tried when the primary is saturated (HTTP 5xx). Empty means the provider default: for Gemini `gemini-3.6-flash,gemini-3.5-flash-lite`; other providers get no automatic fallback.
+- `fallback_models` (optional): Comma-separated models tried when the primary is saturated (HTTP 5xx) or answers without a readable review verdict. Empty means the provider default: for Gemini `gemini-3.6-flash,gemini-3.5-flash-lite`; other providers get no automatic fallback.
 - `model_health_ttl_seconds` (optional): How long a model flagged as saturated is skipped by later runs (defaults to `3600`).
 - `extra_prompt` (optional): Additional system guidance to steer the review.
 - `temperature` (optional): Sampling temperature.
@@ -63,10 +63,12 @@ Providers answer `503 UNAVAILABLE` ("this model is currently experiencing high d
 The action handles it in three layers, for every provider:
 
 1. **Bounded retries.** Each model gets `LLM_MAX_ATTEMPTS` attempts (default `3`) with exponential backoff plus jitter (`LLM_INITIAL_BACKOFF_SECONDS`, default `2`; `LLM_MAX_BACKOFF_SECONDS`, default `20`).
-2. **Model fallback.** When a model exhausts its retries on 5xx, the next model in the chain is used: `model` first, then `fallback_models`, then the provider default chain. A model that answers stays selected for the rest of the run.
+2. **Model fallback.** When a model exhausts its retries on 5xx or returns an answer that carries no readable review verdict, the next model in the chain is used: `model` first, then `fallback_models`, then the provider default chain. A model that answers with a readable verdict stays selected for the rest of the run.
 3. **One-hour saturation flag.** The saturated model is flagged for `model_health_ttl_seconds` (default `3600`) so later chunks and later runs skip it instead of burning the retry budget again.
 
 Requests rejected with a non-retryable status (invalid key, malformed request) are not retried and do not flag anything: only an actual 5xx is evidence of provider-side saturation.
+
+An answer without a readable verdict (for example Gemini reasoning text) counts as a failed attempt but does not flag the model as saturated. If every model in the chain fails that way, the run is still reported as unparseable (`fail_on_unparseable`). Gemini thinking parts are excluded from the parsed answer, and Gemini requests use enough `max_output_tokens` for both thoughts and the JSON verdict.
 
 ```yaml
 with:

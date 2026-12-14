@@ -11,6 +11,7 @@
 #  limitations under the License.
 """Tests for code_reviewer/gemini_client.py — Gemini API interaction layer."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,7 +19,55 @@ from google.genai import errors
 
 from code_reviewer.config import AiReviewConfig
 from code_reviewer.gemini_client import DEFAULT_TOKEN_LIMIT, get_model_context_limit, get_review
+from code_reviewer.llm.base import LLMConfig
 from code_reviewer.llm.gemini_client import GeminiClient, _handle_api_error
+from code_reviewer.utils import _extract_model_text
+
+
+class TestThoughtPartExtraction:
+    """Thinking models must not feed their reasoning into the review payload."""
+
+    def test_thought_parts_are_dropped_from_the_answer(self):
+        thought = SimpleNamespace(text="Wait! Look at release.yml again:", thought=True)
+        answer = SimpleNamespace(text='[{"file": "a.py", "comment": "x"}]', thought=False)
+        response = SimpleNamespace(
+            candidates=[SimpleNamespace(content=SimpleNamespace(parts=[thought, answer]))],
+            text=thought.text + answer.text,
+        )
+
+        assert _extract_model_text(response) == answer.text
+
+    def test_thought_only_response_has_no_answer_text(self):
+        thought = SimpleNamespace(text="\nAnd in release.yml: reasoning that hit the cap", thought=True)
+        response = SimpleNamespace(
+            candidates=[SimpleNamespace(content=SimpleNamespace(parts=[thought]))],
+            text=thought.text,
+        )
+
+        assert _extract_model_text(response) is None
+
+    def test_plain_text_response_is_unchanged(self):
+        response = SimpleNamespace(text="[]")
+
+        assert _extract_model_text(response) == "[]"
+
+
+class TestGenerateContentConfig:
+    """max_output_tokens must cover thinking tokens plus the JSON answer."""
+
+    def test_generate_content_leaves_room_for_thinking(self):
+        client = MagicMock()
+        response = MagicMock()
+        response.text = "[]"
+        response.candidates = []
+        client.models.generate_content.return_value = response
+        gc = GeminiClient(client)
+
+        gc.generate_content("prompt", LLMConfig(model="gemini-3.8-flash", max_output_tokens=8192))
+
+        sent = client.models.generate_content.call_args.kwargs["config"]
+        assert sent.max_output_tokens >= 32768
+
 
 # ---------------------------------------------------------------------------
 # get_model_context_limit

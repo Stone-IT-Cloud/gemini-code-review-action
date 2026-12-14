@@ -29,6 +29,17 @@ from code_reviewer.utils import _extract_model_text, _get_usage_metadata, _safe_
 
 DEFAULT_TOKEN_LIMIT = 1_000_000
 
+# Thinking tokens share the ``max_output_tokens`` budget on Gemini 3 models. The
+# shared 8192-token default gets spent on reasoning, so the model stops
+# mid-thought and never emits the JSON answer. Gemini requests get a floor that
+# leaves room for both thoughts and the review payload.
+GEMINI_MIN_MAX_OUTPUT_TOKENS = 32768
+
+
+def _gemini_max_output_tokens(configured: int | None) -> int:
+    """Max output tokens with room for Gemini thinking plus the JSON answer."""
+    return max(int(configured or 0), GEMINI_MIN_MAX_OUTPUT_TOKENS)
+
 
 # ── Gemini-specific error handling (moved from code_reviewer/quota.py) ────────────────
 
@@ -160,7 +171,7 @@ class GeminiClient(LLMClient):
         gconfig = gemini_types.GenerateContentConfig(
             temperature=config.temperature,
             top_p=config.top_p,
-            max_output_tokens=config.max_output_tokens,
+            max_output_tokens=_gemini_max_output_tokens(config.max_output_tokens),
             response_mime_type="application/json",
             system_instruction=config.system_instruction,
         )
@@ -411,7 +422,7 @@ class GeminiClient(LLMClient):
                 summarize_config = gemini_types.GenerateContentConfig(
                     temperature=temperature,
                     top_p=top_p,
-                    max_output_tokens=max_output_tokens,
+                    max_output_tokens=_gemini_max_output_tokens(max_output_tokens),
                 )
                 response = self._client.models.generate_content(
                     model=model,

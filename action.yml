@@ -65,7 +65,8 @@ inputs:
     default: "gemini-2.5-flash"
   fallback_models:
     description: >-
-      Comma-separated models tried when the primary is saturated (HTTP 5xx).
+      Comma-separated models tried when the primary is saturated (HTTP 5xx)
+      or answers without a readable review verdict.
       Leave empty to use the provider default (Gemini: gemini-3.6-flash,
       gemini-3.5-flash-lite; other providers: no automatic fallback).
     required: false

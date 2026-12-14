@@ -21,7 +21,7 @@ It handles:
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -63,6 +63,7 @@ class _CallContext:
         temperature: float,
         top_p: float,
         max_output_tokens: int,
+        validate: Callable[[str], bool] | None = None,
     ) -> CallResult:
         """Send one prompt through the fallback chain, keeping the winner sticky."""
         result = call_with_fallback(
@@ -79,11 +80,19 @@ class _CallContext:
             health=self.health,
             provider=self.provider,
             policy=self.policy,
+            validate=validate,
         )
         self.errors.extend(result.errors)
         if result.ok:
             self.chain = prioritize(self.chain, result.model)
         return result
+
+
+def _is_readable_verdict(text: str) -> bool:
+    """Whether a model answer carries a readable review verdict (S7)."""
+    from code_reviewer.review_formatter import summarize_parse_outcome  # pylint: disable=import-outside-toplevel
+
+    return summarize_parse_outcome([text]).readable == 1
 
 
 def _generate(
@@ -178,10 +187,15 @@ def run_review(
             temperature=temperature,
             top_p=top_p,
             max_output_tokens=max_output_tokens,
+            validate=_is_readable_verdict,
         )
         if result.ok:
             text = result.text or ""
             return ([text], text)
+        if result.rejected_text:
+            # Every model answered without a verdict: keep the unreadable answer
+            # so the run is still reported as unparseable (S7) instead of clean.
+            return ([result.rejected_text], result.rejected_text)
         return ([], "")
 
     # ── Diff exceeds budget — chunked processing ──────────────────────
@@ -289,10 +303,16 @@ def _review_chunk(
         temperature=temperature,
         top_p=top_p,
         max_output_tokens=max_output_tokens,
+        validate=_is_readable_verdict,
     )
     if result.ok:
         logger.info(f"Chunk {idx}/{total} reviewed successfully with {result.model}")
         return result.text
+    if result.rejected_text:
+        # Answer arrived but held no verdict: return it so the chunk is counted
+        # as unreadable rather than silently dropped.
+        logger.error(f"Chunk {idx}/{total} returned an unreadable answer")
+        return result.rejected_text
     logger.error(f"Failed to get valid response for chunk {idx}/{total}")
     return None
 

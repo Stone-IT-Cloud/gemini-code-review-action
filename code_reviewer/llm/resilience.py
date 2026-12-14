@@ -84,6 +84,7 @@ class CallResult:
     model: str = ""
     attempts: int = 0
     errors: list[str] = field(default_factory=list)
+    rejected_text: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -230,6 +231,7 @@ def call_with_fallback(
     policy: RetryPolicy | None = None,
     sleep: Callable[[float], None] = time.sleep,
     rng: random.Random | None = None,
+    validate: Callable[[str], bool] | None = None,
 ) -> CallResult:
     """Run *call* against each usable model until one answers.
 
@@ -241,17 +243,25 @@ def call_with_fallback(
         policy: Retry budget per model.
         sleep: Injectable sleep, used by tests.
         rng: Injectable randomness for jitter, used by tests.
+        validate: Optional predicate on the answer text. An answer that fails it
+            counts as a failed attempt, so the chain retries and falls back
+            instead of pinning a model that answered unusably.
 
     Returns:
         The last successful result, or an empty result when every model failed.
+        ``rejected_text`` keeps the last answer that failed *validate*.
     """
     policy = policy or RetryPolicy()
     candidates = _usable_candidates(chain, health, provider)
 
     result = CallResult()
     for model in candidates:
-        text, kind, error, used = _attempt_model(model, call, policy=policy, sleep=sleep, rng=rng, errors=result.errors)
+        text, kind, error, rejected, used = _attempt_model(
+            model, call, policy=policy, sleep=sleep, rng=rng, errors=result.errors, validate=validate
+        )
         result.attempts += used
+        if rejected is not None:
+            result.rejected_text = rejected
         if text:
             result.text = text
             result.model = model
@@ -290,21 +300,28 @@ def _attempt_model(
     sleep: Callable[[float], None],
     rng: random.Random | None,
     errors: list[str],
-) -> tuple[str | None, ErrorKind | None, BaseException | None, int]:
-    """Retry one model up to the policy budget; return text, last kind, error and attempts used."""
+    validate: Callable[[str], bool] | None = None,
+) -> tuple[str | None, ErrorKind | None, BaseException | None, str | None, int]:
+    """Retry one model up to the policy budget.
+
+    Returns ``(text, last_kind, last_error, last_rejected, attempts_used)``.
+    """
     last_kind: ErrorKind | None = None
     last_error: BaseException | None = None
+    last_rejected: str | None = None
     for attempt in range(policy.max_attempts):
-        text, kind, error = _try_once(model, call, policy, errors, attempt)
+        text, kind, error, rejected = _try_once(model, call, policy, errors, attempt, validate=validate)
         if text:
             logger.info(f"Model {model} answered after {attempt + 1} attempt(s)")
-            return text, None, None, attempt + 1
+            return text, None, None, None, attempt + 1
         last_kind, last_error = kind, error
+        if rejected is not None:
+            last_rejected = rejected
         if kind in (ErrorKind.FATAL, ErrorKind.MODEL_NOT_FOUND):
-            return None, kind, error, attempt + 1
+            return None, kind, error, last_rejected, attempt + 1
         if attempt + 1 < policy.max_attempts:
             _sleep_before_retry(model, attempt, policy, sleep, rng)
-    return None, last_kind, last_error, policy.max_attempts
+    return None, last_kind, last_error, last_rejected, policy.max_attempts
 
 
 def _try_once(
@@ -313,7 +330,9 @@ def _try_once(
     policy: RetryPolicy,
     errors: list[str],
     attempt: int,
-) -> tuple[str | None, ErrorKind | None, BaseException | None]:
+    *,
+    validate: Callable[[str], bool] | None = None,
+) -> tuple[str | None, ErrorKind | None, BaseException | None, str | None]:
     """Run a single attempt and classify its failure, if any."""
     try:
         text = call(model)
@@ -330,12 +349,16 @@ def _try_once(
         ):
             logger.error("Daily quota exhausted and fail-fast is enabled.")
             raise
-        return None, kind, error
+        return None, kind, error, None
+    if text and (validate is None or validate(text)):
+        return text, None, None, None
     if text:
-        return text, None, None
+        errors.append(f"{model}: answer failed validation")
+        logger.warning(f"Model {model} attempt {attempt + 1}/{policy.max_attempts} returned an unreadable answer")
+        return None, ErrorKind.TRANSIENT, None, text
     errors.append(f"{model}: empty response")
     logger.warning(f"Model {model} attempt {attempt + 1}/{policy.max_attempts} returned an empty response")
-    return None, ErrorKind.TRANSIENT, None
+    return None, ErrorKind.TRANSIENT, None, None
 
 
 def _sleep_before_retry(

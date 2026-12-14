@@ -13,6 +13,8 @@
 
 import re
 
+from loguru import logger
+
 CHAR_PER_TOKEN_ESTIMATE = 2.0
 
 
@@ -38,9 +40,47 @@ def chunk_string(input_string: str, chunk_size: int) -> list[str]:
     return chunked_inputs
 
 
+def _candidate_parts(response) -> list:
+    """Return the content parts of the first candidate, or an empty list."""
+    candidates = getattr(response, "candidates", None)
+    if not isinstance(candidates, list | tuple) or not candidates:
+        return []
+    content = getattr(candidates[0], "content", None)
+    parts = getattr(content, "parts", None)
+    if isinstance(parts, list | tuple):
+        return list(parts)
+    return []
+
+
+def _answer_parts_text(parts) -> str | None:
+    """Join the non-thought answer parts of a Gemini candidate."""
+    text = "".join(
+        part.text
+        for part in parts
+        if isinstance(getattr(part, "text", None), str) and not getattr(part, "thought", False)
+    )
+    if text.strip():
+        return text
+    return None
+
+
 def _extract_model_text(response) -> str | None:
-    """Best-effort extraction of text from a Gemini SDK response."""
+    """Best-effort extraction of the answer text from a Gemini SDK response.
+
+    Thinking models return their reasoning as parts flagged ``thought=True``.
+    Those parts are prose, never the JSON review, so they are skipped; mixing
+    them into the payload turns a valid answer into an unreadable one. When the
+    candidate carries only thought parts there is no answer to parse, so return
+    ``None`` and let the caller retry or fall back to another model.
+    """
     if response is None:
+        return None
+    parts = _candidate_parts(response)
+    answer = _answer_parts_text(parts) if parts else None
+    if answer is not None:
+        return answer
+    if any(getattr(part, "thought", False) for part in parts):
+        logger.warning("Gemini response carried only thought parts; no answer text to parse")
         return None
     return getattr(response, "text", None)
 

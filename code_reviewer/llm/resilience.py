@@ -23,6 +23,8 @@ the same model forever only burns wall-clock time, so the policy is:
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import random
 import re
@@ -349,7 +351,7 @@ def _try_once(
         logger.warning(
             f"Model {model} attempt {attempt + 1}/{policy.max_attempts} failed " f"({kind.value}): {_safe_str(error)}"
         )
-        if kind is ErrorKind.RATE_LIMIT and _looks_like_daily_quota_exhausted(_error_text(error)):
+        if kind is ErrorKind.RATE_LIMIT and _looks_like_daily_quota_exhausted(error):
             logger.warning(f"Model {model} reported an exhausted daily quota")
             return None, ErrorKind.QUOTA, error, None
         return None, kind, error, None
@@ -381,15 +383,11 @@ def _sleep_before_retry(
 # Structured evidence of a quota that cannot recover inside the run. Free text is
 # not trusted: response bodies carry unrelated words (a model named
 # "daily-review", a "requests per day remaining" counter inside a per-minute
-# rejection), so a daily quota is recognized from the provider's own quota id or
-# billing code, plus a few unambiguous phrasings.
+# rejection), so a daily quota is recognized from the provider's own fields —
+# a per-day quota id, or `insufficient_quota` as the billing code of the error
+# object — plus a few unambiguous phrasings.
 _QUOTA_ID_PATTERN = re.compile(r"""['"]quotaid['"]\s*:\s*['"]([^'"]+)['"]""", re.IGNORECASE)
 _DURABLE_QUOTA_ID = re.compile(r"per[_ ]?day", re.IGNORECASE)
-# The billing code must be the value of the provider's own code/type field, never
-# a quoted string elsewhere in the body (a model named "insufficient_quota").
-_BILLING_QUOTA_CODE = re.compile(
-    r"""['"](?:code|type)['"]\s*:\s*['"]insufficient_quota['"]""",
-)
 _DAILY_QUOTA_PHRASES = (
     "daily quota exceeded",
     "daily quota exhausted",
@@ -401,21 +399,69 @@ _DAILY_QUOTA_PHRASES = (
 )
 
 
-def _looks_like_daily_quota_exhausted(message: str) -> bool:
-    """Detect daily quota exhaustion from structured quota ids and clear phrasing.
+def _looks_like_daily_quota_exhausted(error: BaseException | str) -> bool:
+    """Detect daily quota exhaustion from structured fields and clear phrasing.
 
     A per-minute limit reports the same "exceeded your current quota" sentence
     and may even echo the remaining daily counter, so it must stay a retryable
     rate limit: only a per-day quota id or a billing insufficient-quota code
     counts, and a per-day id wins when the error lists several violations.
     """
-    text = message or ""
+    text = _error_text(error) if isinstance(error, BaseException) else (error or "")
     if any(_DURABLE_QUOTA_ID.search(quota_id) for quota_id in _QUOTA_ID_PATTERN.findall(text)):
         return True
-    if _BILLING_QUOTA_CODE.search(text):
+    if isinstance(error, BaseException) and _has_billing_quota_code(error):
         return True
     lowered = text.lower()
     return any(phrase in lowered for phrase in _DAILY_QUOTA_PHRASES)
+
+
+def _payload_roots(error: BaseException) -> list[object]:
+    """Decoded response payloads a provider attached to *error*, if any."""
+    roots: list[object] = []
+    details = getattr(error, "details", None)
+    if isinstance(details, dict | list):
+        roots.append(details)
+    response = getattr(error, "response", None)
+    if response is not None:
+        try:
+            roots.append(response.json())
+        except Exception:  # pylint: disable=broad-exception-caught
+            body = getattr(response, "text", None)
+            if isinstance(body, str) and body.strip():
+                with contextlib.suppress(ValueError):
+                    roots.append(json.loads(body))
+    return roots
+
+
+def _walk_dicts(node: object):
+    """Yield every dict nested inside *node*."""
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from _walk_dicts(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _walk_dicts(value)
+
+
+def _has_billing_quota_code(error: BaseException) -> bool:
+    """Whether ``error.code``/``error.type`` is the billing quota code.
+
+    Only the provider's own error envelope counts: a ``code`` at the top level,
+    a ``type`` somewhere in metadata, or the same text quoted inside a message
+    is not evidence of an exhausted quota.
+    """
+    for root in _payload_roots(error):
+        for node in _walk_dicts(root):
+            envelope = node.get("error")
+            if not isinstance(envelope, dict):
+                continue
+            for key in ("code", "type"):
+                value = envelope.get(key)
+                if isinstance(value, str) and value.strip().lower() == "insufficient_quota":
+                    return True
+    return False
 
 
 def _error_text(error: BaseException) -> str:

@@ -236,6 +236,31 @@ class TestQuotaRecognition:
         assert health.blocked_models() == set()
         assert path.read_bytes() == original
 
+    def test_billing_code_outside_the_error_envelope_does_not_flag(self):
+        """Only error.code / error.type count, not any serialized field."""
+        shapes = (
+            {"code": "insufficient_quota", "message": "Too Many Requests"},
+            {"error": {"message": "Too Many Requests"}, "metadata": {"type": "insufficient_quota"}},
+            {"error": {"message": 'upstream said "type": "insufficient_quota"', "code": "rate_limit_exceeded"}},
+        )
+        for payload in shapes:
+            health = _health()
+            calls: list[str] = []
+            calls_for_payload = calls
+            current_payload = payload
+
+            def call(model: str, _calls=calls_for_payload, _payload=current_payload) -> str | None:
+                _calls.append(model)
+                if model == "primary":
+                    raise _http_error(429, _payload)
+                return "review"
+
+            result = call_with_fallback(["primary", "fallback"], call, health=health, policy=_policy(), sleep=no_sleep)
+
+            assert calls == ["primary", "primary", "primary", "fallback"], payload
+            assert result.model == "fallback"
+            assert not health.is_blocked("gemini:primary"), payload
+
     def test_action_health_ttl_description_covers_missing_models(self):
         """The TTL input also governs the flags set by a 404."""
         action = (Path(__file__).resolve().parents[1] / "action.yml").read_text(encoding="utf-8")

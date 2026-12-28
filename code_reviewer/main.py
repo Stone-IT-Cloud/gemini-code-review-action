@@ -43,6 +43,7 @@ from code_reviewer.review_formatter import (
     filter_by_min_confidence,
     filter_by_severity,
     format_review_comment,
+    format_unavailable_review,
     summarize_parse_outcome,
 )
 from code_reviewer.review_parser import parse_review_response
@@ -560,6 +561,7 @@ def main(
         "temperature": temperature,
         "top_p": top_p,
         "fallback_models": fallback_models,
+        "provider": provider,
         "prompt_chunk_size": diff_chunk_size,
         "comments_text": context.comments_text,
         "supplemental_context": context.supplemental_context,
@@ -572,6 +574,7 @@ def main(
     logger.debug(f"Chunked reviews: {chunked_reviews}")
 
     outcome = summarize_parse_outcome(chunked_reviews)
+    no_answer = not chunked_reviews
     min_severity = _resolve_min_severity(review_level, diff)
     filtered_items, dropped, repeated = _select_items(
         chunked_reviews=chunked_reviews,
@@ -581,17 +584,22 @@ def main(
         min_confidence=min_confidence,
     )
 
-    review_comment = format_review_comment(
-        summarized_review=summarized_review,
-        chunked_reviews=chunked_reviews,
-        min_severity=min_severity,
-        diff=diff,
-        commit_hash=commit_hash,
-        dropped=dropped,
-        repeated=repeated,
-        items=filtered_items,
-    )
-    review_comment = _append_parse_notice(review_comment, outcome)
+    if no_answer:
+        # No model answered (quota, saturation, missing model): report it instead
+        # of rendering a clean "no issues" review for a review that never ran.
+        review_comment = format_unavailable_review(summarized_review, commit_hash)
+    else:
+        review_comment = format_review_comment(
+            summarized_review=summarized_review,
+            chunked_reviews=chunked_reviews,
+            min_severity=min_severity,
+            diff=diff,
+            commit_hash=commit_hash,
+            dropped=dropped,
+            repeated=repeated,
+            items=filtered_items,
+        )
+        review_comment = _append_parse_notice(review_comment, outcome)
 
     # Expose outputs to workflows
     write_github_output("review_result", review_comment)
@@ -600,8 +608,25 @@ def main(
     # is therefore worth saving into the cross-run cache.
     write_github_output("model_health_dirty", "true" if health.dirty else "false")
 
-    if _should_fail_on_parse(outcome, fail_on_unparseable):
-        _fail_on_unparseable(outcome, review_comment, context, commit_hash)
+    if _should_fail_on_parse(outcome, fail_on_unparseable, no_answer=no_answer):
+        detail = summarized_review if no_answer else ""
+        _fail_on_unparseable(outcome, review_comment, context, commit_hash, detail=detail)
+
+    if no_answer:
+        # The review never ran: say so everywhere, never as a clean result.
+        logger.error(summarized_review)
+        if os.getenv("LOCAL") is not None:
+            print(summarized_review)
+            sys.exit(0)
+        _dispatch_ci_output(
+            filtered_items=[],
+            review_comment=review_comment,
+            github_token=context.github_token,
+            github_repository=context.github_repo,
+            pull_request_number=context.pr_number,
+            git_commit_hash=context.commit_hash,
+        )
+        return
 
     if os.getenv("LOCAL") is not None:
         # Never returns: it prints the review and exits 0, or 1 on critical findings.
@@ -789,9 +814,9 @@ def _select_items(
     return fresh, verification.drop_counts(), len(repeated)
 
 
-def _should_fail_on_parse(outcome: ParseOutcome, fail_on_unparseable: bool) -> bool:
-    """Whether an unreadable model answer must fail the run (S7)."""
-    return bool(fail_on_unparseable and outcome.failed)
+def _should_fail_on_parse(outcome: ParseOutcome, fail_on_unparseable: bool, *, no_answer: bool = False) -> bool:
+    """Whether an unreadable or empty model answer must fail the run (S7)."""
+    return bool(fail_on_unparseable and (outcome.failed or no_answer))
 
 
 def _append_parse_notice(comment: str, outcome: ParseOutcome) -> str:
@@ -802,11 +827,19 @@ def _append_parse_notice(comment: str, outcome: ParseOutcome) -> str:
     return f"{comment}\n\n---\n\n{notice}" if comment.strip() else notice
 
 
-def _fail_on_unparseable(outcome: ParseOutcome, review_comment: str, context: _CiContext, commit_hash: str) -> None:
+def _fail_on_unparseable(
+    outcome: ParseOutcome,
+    review_comment: str,
+    context: _CiContext,
+    commit_hash: str,
+    *,
+    detail: str = "",
+) -> None:
     """Report the missing verdict, post the notice when possible, and fail."""
-    logger.error(f"The model produced no readable verdict for {commit_hash or 'this run'}: {outcome.notice()}")
+    reason = detail or outcome.notice()
+    logger.error(f"The model produced no readable verdict for {commit_hash or 'this run'}: {reason}")
     if os.getenv("LOCAL") is not None:
-        print(UNPARSED_SUMMARY)
+        print(detail or UNPARSED_SUMMARY)
     elif context.github_token:
         try:
             _dispatch_ci_output(

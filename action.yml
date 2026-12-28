@@ -65,14 +65,17 @@ inputs:
     default: "gemini-2.5-flash"
   fallback_models:
     description: >-
-      Comma-separated models tried when the primary is saturated (HTTP 5xx)
-      or answers without a readable review verdict.
-      Leave empty to use the provider default (Gemini: gemini-3.6-flash,
-      gemini-3.5-flash-lite; other providers: no automatic fallback).
+      Comma-separated models tried when the primary fails irrecoverably
+      (quota exhausted, HTTP 5xx, model not found) or answers without a
+      readable review verdict. Given a value, it replaces the provider
+      default.
+      Leave empty to use the provider default (Gemini: gemini-3.8-flash,
+      gemini-3.6-flash, gemini-3.5-flash-lite; other providers: no automatic
+      fallback).
     required: false
     default: ""
   model_health_ttl_seconds:
-    description: "How long (seconds) a model flagged as saturated is skipped by later runs"
+    description: "How long (seconds) a model flagged as saturated, out of quota or missing (404) is skipped by later runs"
     required: false
     default: "3600"
   extra_prompt:
@@ -292,6 +295,11 @@ runs:
           -e GITHUB_OUTPUT \
           -e LLM_MODEL_HEALTH_FILE="${HEALTH_DIR}/health.json" \
           -e LLM_MODEL_HEALTH_TTL_SECONDS="${MODEL_HEALTH_TTL_SECONDS}" \
+          -e LLM_MODEL_CHAIN \
+          -e LLM_FAIL_FAST_ON_DAILY_QUOTA \
+          -e LLM_MAX_ATTEMPTS \
+          -e LLM_INITIAL_BACKOFF_SECONDS \
+          -e LLM_MAX_BACKOFF_SECONDS \
           -e ENGRAM_DIR \
           -e ENGRAM_ENABLED \
           -e TEST_RESULTS_PATH \

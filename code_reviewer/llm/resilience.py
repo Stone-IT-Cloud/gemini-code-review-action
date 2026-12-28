@@ -16,8 +16,8 @@ the same model forever only burns wall-clock time, so the policy is:
 
 1. Retry the current model a bounded number of times with exponential backoff
    and jitter.
-2. On persistent saturation, flag the model for an hour and move to the next
-   model in the chain.
+2. On persistent saturation, or on an exhausted daily quota, flag the model for
+   an hour and move to the next model in the chain.
 3. Once a model answers, keep using it for the rest of the run.
 """
 
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -51,6 +52,7 @@ class ErrorKind(StrEnum):
 
     SATURATION = "saturation"
     RATE_LIMIT = "rate_limit"
+    QUOTA = "quota"
     MODEL_NOT_FOUND = "model_not_found"
     TRANSIENT = "transient"
     FATAL = "fatal"
@@ -63,6 +65,8 @@ class RetryPolicy:
     max_attempts: int = 3
     initial_wait: float = 2.0
     max_wait: float = 20.0
+    # When enabled, a model whose daily quota is exhausted is skipped after one
+    # try instead of burning the retry budget on a quota that resets tomorrow.
     fail_fast_on_daily_quota: bool = True
 
     @classmethod
@@ -266,7 +270,7 @@ def call_with_fallback(
             result.text = text
             result.model = model
             return result
-        if kind is ErrorKind.SATURATION:
+        if kind in (ErrorKind.SATURATION, ErrorKind.QUOTA, ErrorKind.MODEL_NOT_FOUND):
             health.block(
                 health_key(provider, model),
                 code=_status_code(error) if error is not None else None,
@@ -319,6 +323,9 @@ def _attempt_model(
             last_rejected = rejected
         if kind in (ErrorKind.FATAL, ErrorKind.MODEL_NOT_FOUND):
             return None, kind, error, last_rejected, attempt + 1
+        if kind is ErrorKind.QUOTA and policy.fail_fast_on_daily_quota:
+            logger.warning(f"Model {model} has no quota left; switching to the next model")
+            return None, kind, error, last_rejected, attempt + 1
         if attempt + 1 < policy.max_attempts:
             _sleep_before_retry(model, attempt, policy, sleep, rng)
     return None, last_kind, last_error, last_rejected, policy.max_attempts
@@ -342,13 +349,9 @@ def _try_once(
         logger.warning(
             f"Model {model} attempt {attempt + 1}/{policy.max_attempts} failed " f"({kind.value}): {_safe_str(error)}"
         )
-        if (
-            kind is ErrorKind.RATE_LIMIT
-            and policy.fail_fast_on_daily_quota
-            and _looks_like_daily_quota_exhausted(_safe_str(error))
-        ):
-            logger.error("Daily quota exhausted and fail-fast is enabled.")
-            raise
+        if kind is ErrorKind.RATE_LIMIT and _looks_like_daily_quota_exhausted(_error_text(error)):
+            logger.warning(f"Model {model} reported an exhausted daily quota")
+            return None, ErrorKind.QUOTA, error, None
         return None, kind, error, None
     if text and (validate is None or validate(text)):
         return text, None, None, None
@@ -375,17 +378,60 @@ def _sleep_before_retry(
         sleep(delay)
 
 
+# Structured evidence of a quota that cannot recover inside the run. Free text is
+# not trusted: response bodies carry unrelated words (a model named
+# "daily-review", a "requests per day remaining" counter inside a per-minute
+# rejection), so a daily quota is recognized from the provider's own quota id or
+# billing code, plus a few unambiguous phrasings.
+_QUOTA_ID_PATTERN = re.compile(r"""['"]quotaid['"]\s*:\s*['"]([^'"]+)['"]""", re.IGNORECASE)
+_DURABLE_QUOTA_ID = re.compile(r"per[_ ]?day", re.IGNORECASE)
+# The billing code must be the value of the provider's own code/type field, never
+# a quoted string elsewhere in the body (a model named "insufficient_quota").
+_BILLING_QUOTA_CODE = re.compile(
+    r"""['"](?:code|type)['"]\s*:\s*['"]insufficient_quota['"]""",
+)
+_DAILY_QUOTA_PHRASES = (
+    "daily quota exceeded",
+    "daily quota exhausted",
+    "daily limit exceeded",
+    "exceeded your daily quota",
+    "exceeded your daily limit",
+    "requests per day exceeded",
+    "per day exceeded",
+)
+
+
 def _looks_like_daily_quota_exhausted(message: str) -> bool:
-    """Detect daily quota exhaustion from error text."""
-    msg = (message or "").lower()
-    return any(
-        needle in msg
-        for needle in (
-            "per day",
-            "daily",
-            "requests per day",
-            "rpd",
-            "day quota",
-            "insufficient_quota",
-        )
-    )
+    """Detect daily quota exhaustion from structured quota ids and clear phrasing.
+
+    A per-minute limit reports the same "exceeded your current quota" sentence
+    and may even echo the remaining daily counter, so it must stay a retryable
+    rate limit: only a per-day quota id or a billing insufficient-quota code
+    counts, and a per-day id wins when the error lists several violations.
+    """
+    text = message or ""
+    if any(_DURABLE_QUOTA_ID.search(quota_id) for quota_id in _QUOTA_ID_PATTERN.findall(text)):
+        return True
+    if _BILLING_QUOTA_CODE.search(text):
+        return True
+    lowered = text.lower()
+    return any(phrase in lowered for phrase in _DAILY_QUOTA_PHRASES)
+
+
+def _error_text(error: BaseException) -> str:
+    """Every text a provider put on *error*, including the HTTP body.
+
+    ``requests.HTTPError`` only carries the status line in ``str(error)``; the
+    quota details live in the response body, so they are read from there too.
+    """
+    parts = [str(error)]
+    response = getattr(error, "response", None)
+    if response is not None:
+        body = getattr(response, "text", None)
+        if isinstance(body, str):
+            parts.append(body)
+    for attribute in ("message", "details"):
+        value = getattr(error, attribute, None)
+        if value:
+            parts.append(str(value))
+    return " ".join(parts)

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import random
 
-import pytest
 from google.genai import errors as genai_errors
 
 from code_reviewer.llm.base import LLMClient, LLMConfig, LLMResponse
@@ -286,20 +285,51 @@ class TestCallWithFallback:
         assert not result.ok
         assert result.rejected_text == "only reasoning"
 
-    def test_daily_quota_failure_fails_fast(self):
+    def test_daily_quota_switches_to_the_fallback_and_flags_the_primary(self):
+        calls: list[str] = []
         health = ModelHealthStore(path=None, ttl_seconds=3600, clock=lambda: 1000.0)
 
         def call(model: str) -> str | None:
-            raise FakeHTTPError(429, "requests per day exceeded")
+            calls.append(model)
+            if model == "primary":
+                raise FakeHTTPError(429, "requests per day exceeded")
+            return "review"
 
-        with pytest.raises(FakeHTTPError):
-            call_with_fallback(
-                ["primary"],
-                call,
-                health=health,
-                policy=_policy(),
-                sleep=no_sleep,
-            )
+        result = call_with_fallback(
+            ["primary", "fallback"],
+            call,
+            health=health,
+            policy=_policy(),
+            sleep=no_sleep,
+        )
+
+        # An exhausted daily quota cannot recover inside the run: one try, then switch.
+        assert calls == ["primary", "fallback"]
+        assert result.text == "review"
+        assert result.model == "fallback"
+        assert health.is_blocked("gemini:primary")
+
+    def test_quota_exceeded_on_every_model_returns_an_empty_result_instead_of_raising(self):
+        calls: list[str] = []
+        health = ModelHealthStore(path=None, ttl_seconds=3600, clock=lambda: 1000.0)
+
+        def call(model: str) -> str | None:
+            calls.append(model)
+            raise FakeHTTPError(429, "Daily quota exhausted. Retry tomorrow.")
+
+        result = call_with_fallback(
+            ["primary", "fallback"],
+            call,
+            health=health,
+            policy=_policy(),
+            sleep=no_sleep,
+        )
+
+        assert calls == ["primary", "fallback"]
+        assert not result.ok
+        assert result.attempts == 2
+        assert len(result.errors) == 2
+        assert health.blocked_models() == {"gemini:primary", "gemini:fallback"}
 
 
 class TestRunReviewFallback:
@@ -334,6 +364,53 @@ class TestRunReviewFallback:
         assert chunks == [VERDICT]
         assert summary == VERDICT
         assert health.is_blocked("gemini:primary")
+
+    def test_quota_exhausted_model_falls_back_and_is_flagged(self, monkeypatch):
+        monkeypatch.setenv("LLM_MAX_ATTEMPTS", "2")
+        monkeypatch.setenv("LLM_INITIAL_BACKOFF_SECONDS", "0")
+        monkeypatch.setenv("LLM_MAX_BACKOFF_SECONDS", "0")
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        monkeypatch.setenv("LLM_FAIL_FAST_ON_DAILY_QUOTA", "1")
+        client = FakeClient(
+            lambda model: FakeHTTPError(429, "requests per day exceeded") if model == "primary" else VERDICT
+        )
+        health = ModelHealthStore(path=None, ttl_seconds=3600)
+
+        chunks, summary = run_review(client, self._config(), health=health)
+
+        assert client.calls == ["primary", "fallback"]
+        assert chunks == [VERDICT]
+        assert summary == VERDICT
+        assert health.is_blocked("gemini:primary")
+
+    def test_quota_exhausted_model_spends_the_budget_when_fail_fast_is_disabled(self, monkeypatch):
+        monkeypatch.setenv("LLM_MAX_ATTEMPTS", "2")
+        monkeypatch.setenv("LLM_INITIAL_BACKOFF_SECONDS", "0")
+        monkeypatch.setenv("LLM_MAX_BACKOFF_SECONDS", "0")
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        monkeypatch.setenv("LLM_FAIL_FAST_ON_DAILY_QUOTA", "0")
+        client = FakeClient(
+            lambda model: FakeHTTPError(429, "requests per day exceeded") if model == "primary" else VERDICT
+        )
+        health = ModelHealthStore(path=None, ttl_seconds=3600)
+
+        chunks, summary = run_review(client, self._config(), health=health)
+
+        assert client.calls == ["primary", "primary", "fallback"]
+        assert chunks == [VERDICT]
+        assert summary == VERDICT
+        assert health.is_blocked("gemini:primary")
+
+    def test_config_provider_beats_the_environment_for_chain_resolution(self, monkeypatch):
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        monkeypatch.setenv("LLM_MAX_ATTEMPTS", "1")
+        # The primary fails, so the chain's contents become visible in the calls.
+        client = FakeClient(lambda model: FakeHTTPError(503))
+
+        run_review(client, self._config(model="gpt-4o", fallback_models="", provider="openai"), health=None)
+
+        # No Gemini defaults may leak into an OpenAI chain.
+        assert client.calls == ["gpt-4o"]
 
     def test_unreadable_verdict_falls_back_to_the_next_model(self, monkeypatch):
         monkeypatch.setenv("LLM_MAX_ATTEMPTS", "1")

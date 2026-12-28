@@ -26,6 +26,7 @@ class AiReviewConfig(TypedDict):
     prompt_chunk_size: int
     comments_text: str
     fallback_models: NotRequired[str]
+    provider: NotRequired[str | None]
     temperature: NotRequired[float]
     top_p: NotRequired[float]
     max_output_tokens: NotRequired[int]

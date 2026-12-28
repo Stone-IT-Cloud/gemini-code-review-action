@@ -23,8 +23,8 @@ If the diff exceeds the model's context window, the Action splits it into chunks
 - `github_pull_request_number` (required): PR number (defaults to `${{ github.event.pull_request.number }}`).
 - `git_commit_hash` (required): PR head SHA (defaults to `${{ github.event.pull_request.head.sha }}`).
 - `model` (required): AI model name (e.g., `gemini-2.5-flash`, `openai/gpt-4o`, `anthropic/claude-sonnet-4`, `deepseek/deepseek-chat`).
-- `fallback_models` (optional): Comma-separated models tried when the primary is saturated (HTTP 5xx) or answers without a readable review verdict. Empty means the provider default: for Gemini `gemini-3.6-flash,gemini-3.5-flash-lite`; other providers get no automatic fallback.
-- `model_health_ttl_seconds` (optional): How long a model flagged as saturated is skipped by later runs (defaults to `3600`).
+- `fallback_models` (optional): Comma-separated models tried when the primary fails irrecoverably (HTTP 5xx, quota exhausted, model not found) or answers without a readable review verdict. Empty means the provider default: for Gemini `gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite`; other providers get no automatic fallback.
+- `model_health_ttl_seconds` (optional): How long a model flagged as saturated, out of quota or missing (404) is skipped by later runs (defaults to `3600`).
 - `extra_prompt` (optional): Additional system guidance to steer the review.
 - `temperature` (optional): Sampling temperature.
 - `top_p` (optional): Nucleus sampling.
@@ -42,7 +42,7 @@ If the diff exceeds the model's context window, the Action splits it into chunks
 
 The following optional environment variables can be set to configure quota tracking and fail-fast behavior:
 
-- `GEMINI_FAIL_FAST_ON_NO_QUOTA` (default: `1`): When set to `1`, the action will immediately fail when daily quota exhaustion is detected, rather than continuing to retry. Set to `0` to disable fail-fast.
+- `GEMINI_FAIL_FAST_ON_NO_QUOTA` (default: `1`): legacy Gemini client knob (used by the deprecated `code_reviewer/gemini_client.py` path). The review pipeline is governed by `LLM_FAIL_FAST_ON_DAILY_QUOTA` below.
 - `GEMINI_QUOTA_RPM` (optional): Your Gemini API requests-per-minute quota limit. When provided, the action logs estimated remaining RPM after each request.
 - `GEMINI_QUOTA_TPM` (optional): Your Gemini API tokens-per-minute quota limit. When provided, the action logs estimated remaining TPM after each request.
 - `GEMINI_QUOTA_RPD` (optional): Your Gemini API requests-per-day quota limit. When provided, the action logs estimated remaining RPD after each request.
@@ -60,13 +60,14 @@ env:
 
 Providers answer `503 UNAVAILABLE` ("this model is currently experiencing high demand") when the serving pool of **that specific model** is saturated. It is not a quota problem, and it can last from seconds to hours, so retrying the same model forever is a losing strategy.
 
-The action handles it in three layers, for every provider:
+The action handles it in four layers, for every provider:
 
 1. **Bounded retries.** Each model gets `LLM_MAX_ATTEMPTS` attempts (default `3`) with exponential backoff plus jitter (`LLM_INITIAL_BACKOFF_SECONDS`, default `2`; `LLM_MAX_BACKOFF_SECONDS`, default `20`).
-2. **Model fallback.** When a model exhausts its retries on 5xx or returns an answer that carries no readable review verdict, the next model in the chain is used: `model` first, then `fallback_models`, then the provider default chain. A model that answers with a readable verdict stays selected for the rest of the run.
-3. **One-hour saturation flag.** The saturated model is flagged for `model_health_ttl_seconds` (default `3600`) so later chunks and later runs skip it instead of burning the retry budget again.
+2. **Model fallback.** When a model exhausts its retries on 5xx, is out of quota, is no longer served (404), or returns an answer that carries no readable review verdict, the next model in the chain is used: `model` first, then `fallback_models` (which replaces the provider defaults when given), otherwise the provider default chain. A model that answers with a readable verdict stays selected for the rest of the run.
+3. **One-hour saturation flag.** The saturated, out-of-quota or missing model is flagged for `model_health_ttl_seconds` (default `3600`) so later chunks and later runs skip it instead of burning the retry budget again. The flag is a hint, not a hard stop: when every model in the chain is flagged, the whole chain is tried again with a warning.
+4. **Quota exhaustion.** A `429` that reports an exhausted *daily* quota cannot recover inside the run, so the model is tried once, flagged, and skipped in favour of the next model. Detection uses the provider's own evidence — a per-day quota id in a Gemini `QuotaFailure`, the OpenAI-compatible `insufficient_quota` code, or an unambiguous daily-exhaustion phrasing — read from both the exception and the HTTP response body. A plain rate limit (`429` with none of that evidence, including a per-minute quota id that reports the same "exceeded your current quota" wording) is retried with backoff and never flags the model. Setting `LLM_FAIL_FAST_ON_DAILY_QUOTA=0` makes the action spend the full retry budget on the exhausted model before switching; the default is `1`, one try then switch.
 
-Requests rejected with a non-retryable status (invalid key, malformed request) are not retried and do not flag anything: only an actual 5xx is evidence of provider-side saturation.
+Requests rejected with a non-retryable status (invalid key, malformed request) are not retried and do not flag anything: only an actual 5xx, a model no longer served (404) or an exhausted quota flags a model.
 
 An answer without a readable verdict (for example Gemini reasoning text) counts as a failed attempt but does not flag the model as saturated. If every model in the chain fails that way, the run is still reported as unparseable (`fail_on_unparseable`). Gemini thinking parts are excluded from the parsed answer, and Gemini requests use enough `max_output_tokens` for both thoughts and the JSON verdict.
 
@@ -81,9 +82,10 @@ with:
 
 ### Model chain environment variables
 
-- `LLM_MODEL_CHAIN`: full comma-separated chain, overriding `model` and `fallback_models`.
+- `LLM_MODEL_CHAIN`: full comma-separated chain, overriding `model` and `fallback_models`. The composite action forwards it from the workflow `env`.
+- `LLM_FAIL_FAST_ON_DAILY_QUOTA` (default `1`): `1` skips an out-of-quota model after one try and switches; `0` retries it first.
 - `LLM_MAX_ATTEMPTS` (default `3`): attempts per model before switching.
-- `LLM_INITIAL_BACKOFF_SECONDS` / `LLM_MAX_BACKOFF_SECONDS` (defaults `2` / `20`).
+- `LLM_INITIAL_BACKOFF_SECONDS` / `LLM_MAX_BACKOFF_SECONDS` (defaults `2` / `20`). Both, like `LLM_MAX_ATTEMPTS`, can be set on the job `env` and read directly inside the container.
 - `LLM_MODEL_HEALTH_FILE` / `LLM_MODEL_HEALTH_TTL_SECONDS`: state location and flag lifetime (the action sets these for you).
 
 ## Provider Configuration

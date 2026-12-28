@@ -123,7 +123,7 @@ def _generate(
 
 def _build_context(config: Mapping[str, Any], health: ModelHealthStore | None = None) -> _CallContext:
     """Resolve the provider, model chain, health store and retry policy."""
-    provider = (os.getenv("LLM_PROVIDER") or "gemini").strip().lower()
+    provider = (config.get("provider") or os.getenv("LLM_PROVIDER") or "gemini").strip().lower()
     chain = resolve_chain(
         config.get("model"),
         config.get("fallback_models"),
@@ -196,7 +196,9 @@ def run_review(
             # Every model answered without a verdict: keep the unreadable answer
             # so the run is still reported as unparseable (S7) instead of clean.
             return ([result.rejected_text], result.rejected_text)
-        return ([], "")
+        # No model produced an answer at all (quota, saturation, missing model):
+        # report it the same way the chunked path does instead of a clean empty run.
+        return ([], _unavailable_message(ctx.chain))
 
     # ── Diff exceeds budget — chunked processing ──────────────────────
     chunked_diff_list = chunk_string(input_string=diff, chunk_size=prompt_chunk_size)
@@ -223,12 +225,7 @@ def run_review(
     if len(chunked_reviews) <= 1:
         if len(chunked_reviews) == 1:
             return chunked_reviews, chunked_reviews[0]
-        return (
-            [],
-            "Unable to generate review (LLM unavailable, rate limited or quota exceeded "
-            f"after trying: {', '.join(ctx.chain)}). "
-            "Please rerun later or reduce request volume.",
-        )
+        return ([], _unavailable_message(ctx.chain))
 
     # ── Summarize multiple chunk reviews ──────────────────────────────
     summarized = _summarize_chunks(
@@ -240,6 +237,15 @@ def run_review(
         max_output_tokens=max_output_tokens,
     )
     return chunked_reviews, summarized
+
+
+def _unavailable_message(chain: list[str]) -> str:
+    """User-visible report for a run where no model answered."""
+    return (
+        "Unable to generate review (LLM unavailable, rate limited or quota exceeded "
+        f"after trying: {', '.join(chain)}). "
+        "Please rerun later or reduce request volume."
+    )
 
 
 def _get_context_limit(client: LLMClient, model: str) -> int:

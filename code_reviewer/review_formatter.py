@@ -356,6 +356,12 @@ def _unavailable_comment(commit_hash: str | None) -> str:
     return f"{header}{UNPARSED_SUMMARY}\n\n---\n\n{UNPARSED_NOTICE}"
 
 
+def format_unavailable_review(message: str, commit_hash: str | None = None) -> str:
+    """State that the review could not run, instead of a clean result."""
+    header = f"{_review_header(commit_hash)}\n\n" if commit_hash else ""
+    return f"{header}{message}\n\n---\n\n{UNPARSED_NOTICE}"
+
+
 def _selected_body(items: list[dict]) -> str:
     """Render exactly the findings the caller selected."""
     return "\n\n".join(_format_item_line(item) for item in items)

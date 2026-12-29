@@ -32,6 +32,26 @@ inputs:
     description: "The Anthropic API key (required when provider=anthropic)"
     required: false
     default: ""
+  deepseek_api_key:
+    description: "The DeepSeek API key (required when provider=deepseek)"
+    required: false
+    default: ""
+  qwen_api_key:
+    description: "The Qwen (Alibaba Cloud) API key (required when provider=qwen). DASHSCOPE_API_KEY from the job env works too."
+    required: false
+    default: ""
+  kimi_api_key:
+    description: "The Kimi (Moonshot AI) API key (required when provider=kimi). MOONSHOT_API_KEY from the job env works too."
+    required: false
+    default: ""
+  baichuan_api_key:
+    description: "The Baichuan API key (required when provider=baichuan)"
+    required: false
+    default: ""
+  zhipu_api_key:
+    description: "The Zhipu (GLM) API key (required when provider=zhipu)"
+    required: false
+    default: ""
   openai_base_url:
     description: "Base URL for OpenAI-compatible APIs. For OpenRouter use https://openrouter.ai/api/v1"
     required: false
@@ -218,13 +238,29 @@ runs:
         REVIEW_MEMORY_PATH: ${{ inputs.review_memory_path }}
         ENGRAM_DIR: ${{ inputs.review_memory_path }}
         ENGRAM_ENABLED: ${{ inputs.review_memory_enabled }}
-        OPENAI_API_KEY: ${{ inputs.openai_api_key }}
-        ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
-        OPENAI_BASE_URL: ${{ inputs.openai_base_url }}
+        GEMINI_API_KEY_INPUT: ${{ inputs.gemini_api_key }}
+        OPENAI_API_KEY_INPUT: ${{ inputs.openai_api_key }}
+        ANTHROPIC_API_KEY_INPUT: ${{ inputs.anthropic_api_key }}
+        DEEPSEEK_API_KEY_INPUT: ${{ inputs.deepseek_api_key }}
+        QWEN_API_KEY_INPUT: ${{ inputs.qwen_api_key }}
+        KIMI_API_KEY_INPUT: ${{ inputs.kimi_api_key }}
+        BAICHUAN_API_KEY_INPUT: ${{ inputs.baichuan_api_key }}
+        ZHIPU_API_KEY_INPUT: ${{ inputs.zhipu_api_key }}
+        OPENAI_BASE_URL_INPUT: ${{ inputs.openai_base_url }}
       run: |
         set -euo pipefail
 
         DIFF_FILE="${PR_DIFF_FILE}"
+
+        # Provider credentials: a non-empty input wins, an empty input leaves a
+        # job/workflow env var of the same name usable.
+        for KEY in GEMINI_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY \
+          QWEN_API_KEY KIMI_API_KEY BAICHUAN_API_KEY ZHIPU_API_KEY OPENAI_BASE_URL; do
+          INPUT_VAR="${KEY}_INPUT"
+          if [[ -n "${!INPUT_VAR:-}" ]]; then
+            export "${KEY}=${!INPUT_VAR}"
+          fi
+        done
 
         # Cross-run model health state (1h saturation flags).
         HEALTH_DIR="${MODEL_HEALTH_DIR:-${RUNNER_TEMP:-/tmp}/llm-model-health}"
@@ -280,8 +316,21 @@ runs:
           -e LLM_PROVIDER \
           -e GEMINI_API_KEY \
           -e OPENAI_API_KEY \
+          -e LLM_API_KEY \
           -e ANTHROPIC_API_KEY \
+          -e DEEPSEEK_API_KEY \
+          -e QWEN_API_KEY \
+          -e DASHSCOPE_API_KEY \
+          -e KIMI_API_KEY \
+          -e MOONSHOT_API_KEY \
+          -e BAICHUAN_API_KEY \
+          -e ZHIPU_API_KEY \
           -e OPENAI_BASE_URL \
+          -e DEEPSEEK_BASE_URL \
+          -e QWEN_BASE_URL \
+          -e KIMI_BASE_URL \
+          -e BAICHUAN_BASE_URL \
+          -e ZHIPU_BASE_URL \
           -e GITHUB_TOKEN \
           -e GITHUB_REPOSITORY \
           -e GITHUB_PULL_REQUEST_NUMBER \

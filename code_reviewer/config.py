@@ -37,16 +37,16 @@ class AiReviewConfig(TypedDict):
 
 # ── Provider-specific API key env vars ──────────────────────────────────────
 
-_PROVIDER_API_KEYS: dict[str, str] = {
-    "gemini": "GEMINI_API_KEY",
-    "openai": "OPENAI_API_KEY",
-    "openrouter": "OPENAI_API_KEY",
-    "deepseek": "DEEPSEEK_API_KEY",
-    "qwen": "QWEN_API_KEY",
-    "kimi": "KIMI_API_KEY",
-    "baichuan": "BAICHUAN_API_KEY",
-    "zhipu": "ZHIPU_API_KEY",
-    "anthropic": "ANTHROPIC_API_KEY",
+_PROVIDER_API_KEYS: dict[str, tuple[str, ...]] = {
+    "gemini": ("GEMINI_API_KEY",),
+    "openai": ("OPENAI_API_KEY", "LLM_API_KEY"),
+    "openrouter": ("OPENAI_API_KEY", "LLM_API_KEY"),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "qwen": ("QWEN_API_KEY", "DASHSCOPE_API_KEY"),
+    "kimi": ("KIMI_API_KEY", "MOONSHOT_API_KEY"),
+    "baichuan": ("BAICHUAN_API_KEY",),
+    "zhipu": ("ZHIPU_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
 }
 
 _CI_REQUIRED_VARS = [
@@ -72,10 +72,13 @@ def check_required_env_vars() -> None:
 
     required: list[str] = []
 
-    # Provider API key
-    api_key_var = _PROVIDER_API_KEYS.get(provider)
-    if api_key_var:
-        required.append(api_key_var)
+    # Provider API key (any of the accepted names for this provider)
+    key_names = _PROVIDER_API_KEYS.get(provider)
+    if key_names and not any((os.getenv(name) or "").strip() for name in key_names):
+        joined = " or ".join(key_names)
+        raise ValueError(
+            f"{joined} is not set or is empty. " f"This variable is required when LLM_PROVIDER={provider!r}."
+        )
 
     # CI-only vars (not needed in local mode)
     if os.getenv("LOCAL") is None:
